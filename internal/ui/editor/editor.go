@@ -132,6 +132,31 @@ type Editor struct {
 	popupSelStyle lipgloss.Style
 }
 
+// curStyle is the cursor look for the current mode. The cursor is drawn by
+// the editor (the terminal one is hidden), so its shape cannot change like
+// in vim: the mode shows through its colour — same colours as the mode badge
+// of the status bar — and an underline where vim uses a horizontal bar.
+func (e *Editor) curStyle() lipgloss.Style {
+	switch {
+	case e.mode == Insert: // green block
+		return cursorInsert
+	case e.mode == Replace: // green underline (vim: horizontal bar)
+		return cursorReplace
+	case e.mode == Visual || e.mode == VisualLine: // pink block
+		return cursorVisual
+	case e.op != "": // operator pending, e.g. d… c… (vim: half-height bar)
+		return cursorPending
+	}
+	return e.cursorStyle
+}
+
+var (
+	cursorInsert  = lipgloss.NewStyle().Background(lipgloss.Color("71")).Foreground(lipgloss.Color("231"))
+	cursorVisual  = lipgloss.NewStyle().Background(lipgloss.Color("176")).Foreground(lipgloss.Color("235"))
+	cursorReplace = lipgloss.NewStyle().Underline(true).Bold(true).Foreground(lipgloss.Color("71"))
+	cursorPending = lipgloss.NewStyle().Underline(true).Bold(true).Foreground(lipgloss.Color("221"))
+)
+
 func New() *Editor {
 	return &Editor{
 		lines:       [][]rune{{}},
@@ -844,7 +869,7 @@ func (e *Editor) View() string {
 			}
 			switch {
 			case e.focused && r == e.row && c == e.col:
-				sb.WriteString(e.cursorStyle.Render(ch))
+				sb.WriteString(e.curStyle().Render(ch))
 			case e.inSelection(r, c):
 				sb.WriteString(e.selStyle.Render(ch))
 			default:
@@ -853,7 +878,7 @@ func (e *Editor) View() string {
 		}
 		// cursor at end of line (empty line or insert position)
 		if e.focused && r == e.row && e.col >= end && e.col >= len(line) {
-			sb.WriteString(e.cursorStyle.Render(" "))
+			sb.WriteString(e.curStyle().Render(" "))
 		}
 	}
 	out := sb.String()

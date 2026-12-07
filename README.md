@@ -269,6 +269,10 @@ PGAK_LIVE=1 go test ./...     # + integration tests (local postgres required)
 
 ---
 
+## License
+
+[MIT](LICENSE) — use, modify, fork and redistribute freely, for any purpose.
+
 # pgak (Français)
 
 [English](#pgak) · **Français**
@@ -537,3 +541,7 @@ Pièges classiques :
 go test ./...                 # tests unitaires
 PGAK_LIVE=1 go test ./...     # + tests d'intégration (postgres local requis)
 ```
+
+## Licence
+
+[MIT](LICENSE) — utilisation, modification, fork et redistribution libres, pour tout usage.

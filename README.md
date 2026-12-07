@@ -171,7 +171,7 @@ Insert mode: `ctrl+w` delete the word before the cursor, `ctrl+u` delete to the 
 Visual mode: motions and text objects extend the selection, `o` swaps the ends, `gv` reselects. Then `y d x c s` · `Y D X C S R` (linewise) · `> <` (with count) · `~ u U` · `J gJ` · `r` + char · `p` (replace with the register, the replaced text goes to the register).
 
 - `esc`: insert → normal → window mode (in a modal: normal → close)
-- Yanks also go to the system clipboard
+- Yanks also go to the system clipboard, and `p` / `P` paste it (also in visual mode, where `p` replaces the selection and `P` does so without overwriting the clipboard)
 - Not implemented: block visual (`ctrl+v`), named registers, macros, `=`, `:` commands. `ctrl+e`, `ctrl+o`, `ctrl+p`, `ctrl+t`, `ctrl+j`, `ctrl+k` are application shortcuts.
 
 ### Results (green)
@@ -460,7 +460,7 @@ Mode insertion : `ctrl+w` supprime le mot avant le curseur, `ctrl+u` supprime ju
 Mode visuel : motions et objets de texte étendent la sélection, `o` échange les extrémités, `gv` resélectionne. Puis `y d x c s` · `Y D X C S R` (lignes entières) · `> <` (avec compteur) · `~ u U` · `J gJ` · `r` + caractère · `p` (remplace par le registre, le texte remplacé va dans le registre).
 
 - `esc` : insertion → normal → mode fenêtre (dans une modale : normal → fermeture)
-- Les yanks vont aussi dans le presse-papier système
+- Les yanks vont aussi dans le presse-papier système, et `p` / `P` le collent (aussi en mode visuel, où `p` remplace la sélection et `P` fait de même sans écraser le presse-papier)
 - Non implémenté : visuel par blocs (`ctrl+v`), registres nommés, macros, `=`, commandes `:`. `ctrl+e`, `ctrl+o`, `ctrl+p`, `ctrl+t`, `ctrl+j`, `ctrl+k` sont des raccourcis de l'application.
 
 ### Résultats (verte)

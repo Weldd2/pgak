@@ -86,7 +86,7 @@ func (e *Editor) updateVisual(msg tea.KeyMsg) {
 		e.row = a.row
 		e.joinLines(maxInt(1, b.row-a.row), key == "J")
 	case "p", "P":
-		e.visualPaste()
+		e.visualPaste(key == "p")
 	}
 }
 
@@ -134,9 +134,12 @@ func (e *Editor) visualOp(op string, forceLines bool, times int) {
 	e.applyCharwiseOp(a, b)
 }
 
-// visualPaste replaces the selection with the register; the replaced text
-// ends up in the register (vim behaviour).
-func (e *Editor) visualPaste() {
+// visualPaste replaces the selection with the register (the system
+// clipboard, see syncReg). With p the replaced text ends up in the register;
+// with P the register is left alone, so the same text can be pasted again
+// (vim behaviour).
+func (e *Editor) visualPaste(yankReplaced bool) {
+	e.syncReg()
 	saved := e.reg
 	linewise := e.mode == VisualLine
 	a, b, _ := e.selRange()
@@ -173,7 +176,9 @@ func (e *Editor) visualPaste() {
 		end := e.insertAt(a, text)
 		e.row, e.col = end.row, maxInt(0, end.col-1)
 	}
-	e.reg = register{deleted, linewise}
-	e.yankToClipboard(deleted)
+	if yankReplaced {
+		e.reg = register{deleted, linewise}
+		e.yankToClipboard(deleted)
+	}
 	e.clamp()
 }

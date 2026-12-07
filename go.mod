@@ -1,4 +1,4 @@
-module pgak
+module github.com/Weldd2/pgak
 
 go 1.27.1
 

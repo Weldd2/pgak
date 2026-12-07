@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"testing"
 
-	"pgak/internal/config"
+	"github.com/Weldd2/pgak/internal/config"
 )
 
 func TestInsertTarget(t *testing.T) {

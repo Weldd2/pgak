@@ -4,7 +4,7 @@ import (
 	"os"
 	"testing"
 
-	"pgak/internal/config"
+	"github.com/Weldd2/pgak/internal/config"
 )
 
 func TestMain(m *testing.M) {

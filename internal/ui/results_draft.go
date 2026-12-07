@@ -3,7 +3,7 @@ package ui
 import (
 	"github.com/mattn/go-runewidth"
 
-	"pgak/internal/i18n"
+	"github.com/Weldd2/pgak/internal/i18n"
 )
 
 // A draft is a row being composed in the grid before it is inserted: o opens

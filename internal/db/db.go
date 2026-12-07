@@ -8,7 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"pgak/internal/config"
+	"github.com/Weldd2/pgak/internal/config"
 )
 
 // Result holds the outcome of a query.

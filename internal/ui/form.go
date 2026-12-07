@@ -8,8 +8,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"pgak/internal/config"
-	"pgak/internal/i18n"
+	"github.com/Weldd2/pgak/internal/config"
+	"github.com/Weldd2/pgak/internal/i18n"
 )
 
 // ConnForm is a classic form to create/edit a connection.

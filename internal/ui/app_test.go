@@ -68,10 +68,10 @@ func TestInitOpensConnModal(t *testing.T) {
 	if !strings.Contains(v, "Connexions") {
 		t.Fatal("modal not rendered")
 	}
-	// esc in insert -> normal mode, esc again -> close
-	press(a, "esc", "esc")
+	// the picker opens in normal mode: esc closes it
+	press(a, "esc")
 	if a.modal != nil {
-		t.Fatal("modal should be closed after esc esc")
+		t.Fatal("modal should be closed after esc")
 	}
 }
 
@@ -976,5 +976,229 @@ func TestAppDraftRowEsc(t *testing.T) {
 	press(a, "esc")
 	if a.focused {
 		t.Fatal("second esc should go back to window mode")
+	}
+}
+
+func items(labels ...string) []SelectItem {
+	out := make([]SelectItem, len(labels))
+	for i, l := range labels {
+		out[i] = SelectItem{Label: l, Value: l}
+	}
+	return out
+}
+
+func keyOf(k string) tea.KeyMsg {
+	switch k {
+	case "esc":
+		return tea.KeyMsg{Type: tea.KeyEsc}
+	case "enter":
+		return tea.KeyMsg{Type: tea.KeyEnter}
+	case "ctrl+s":
+		return tea.KeyMsg{Type: tea.KeyCtrlS}
+	}
+	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
+}
+
+// Selects open in normal mode on the list: j/k browse right away, the search
+// bar sits above the first item and enter activates it.
+func TestSelectModalBrowseByDefault(t *testing.T) {
+	m := NewSelectModal("t", items("alpha", "beta", "gamma"))
+	m.SetSize(40, 10)
+	send := func(keys ...string) (res *SelectResult) {
+		for _, k := range keys {
+			res = m.Update(keyOf(k))
+		}
+		return res
+	}
+	if m.InsertMode() || m.onSearch {
+		t.Fatal("should open in normal mode, on the list")
+	}
+	send("j", "j", "j") // clamped on the last item
+	if m.cursor != 2 {
+		t.Fatalf("jjj: cursor=%d", m.cursor)
+	}
+	if res := send("k", "enter"); res == nil || res.Item.Label != "beta" {
+		t.Fatalf("k enter should pick beta, got %+v", res)
+	}
+
+	// k from the first item reaches the search bar; enter activates it
+	send("g", "k")
+	if !m.onSearch || m.InsertMode() {
+		t.Fatalf("gk: onSearch=%v insert=%v", m.onSearch, m.InsertMode())
+	}
+	if !strings.Contains(m.View(), "esc fermer") {
+		t.Fatalf("search bar hint missing:\n%s", m.View())
+	}
+	if res := send("enter"); res != nil || !m.InsertMode() {
+		t.Fatal("enter on the search bar should start the search, not select")
+	}
+	send("g", "a") // typed, not interpreted
+	if m.query != "ga" || len(m.filtered) != 1 {
+		t.Fatalf("query=%q filtered=%d", m.query, len(m.filtered))
+	}
+	// esc: back to the filtered list; j from the search bar enters the list
+	send("esc")
+	if m.InsertMode() || m.onSearch || m.query != "ga" {
+		t.Fatalf("esc: insert=%v onSearch=%v query=%q", m.InsertMode(), m.onSearch, m.query)
+	}
+	send("k", "j")
+	if m.onSearch {
+		t.Fatal("j should leave the search bar for the list")
+	}
+	if res := send("enter"); res == nil || res.Item.Label != "gamma" {
+		t.Fatalf("enter should pick gamma, got %+v", res)
+	}
+	// "/" is a shortcut to the search; enter there picks the top match
+	if res := send("/", "enter"); res == nil || res.Item.Label != "gamma" {
+		t.Fatalf("/ enter should pick the top match, got %+v", res)
+	}
+	// no match: nothing to browse, the cursor falls back on the search bar
+	send("z", "z", "esc")
+	if !m.onSearch {
+		t.Fatal("empty list should leave the cursor on the search bar")
+	}
+	if res := send("esc"); res == nil || !res.Canceled {
+		t.Fatal("esc in normal mode should close")
+	}
+}
+
+func TestSelectModalHorizontalScroll(t *testing.T) {
+	long := "select " + strings.Repeat("col, ", 20) + "END from t"
+	m := NewSelectModal("t", items("short", long))
+	m.SetSize(30, 10)
+	if strings.Contains(m.View(), "END") {
+		t.Fatal("the long line should be truncated at first")
+	}
+	m.Update(keyOf("$"))
+	if v := m.View(); !strings.Contains(v, "END from t") {
+		t.Fatalf("$ should show the end of the longest line:\n%s", v)
+	}
+	m.Update(keyOf("h"))
+	if m.hscroll != m.maxHScroll()-hscrollStep {
+		t.Fatalf("h: hscroll=%d", m.hscroll)
+	}
+	m.Update(keyOf("0"))
+	m.Update(keyOf("h")) // clamped
+	if m.hscroll != 0 || !strings.Contains(m.View(), "short") {
+		t.Fatalf("0: hscroll=%d", m.hscroll)
+	}
+	m.Update(keyOf("l"))
+	if m.hscroll != hscrollStep {
+		t.Fatalf("l: hscroll=%d", m.hscroll)
+	}
+}
+
+// fillNewConn opens the new-connection form and types a valid connection.
+func fillNewConn(a *App, name string) {
+	a.modal = nil
+	a.form = NewConnForm(nil)
+	a.form.SetSize(60, 20)
+	a.form.fields[0].value = name
+	a.form.fields[1].value = "db.example.com"
+	a.form.fields[3].value = "app"
+	a.form.fields[passwordField].value = "s3cret"
+}
+
+// The connection is tested before it is saved: a failing test keeps the form
+// open with the error and writes nothing.
+func TestConnFormTestIsMandatory(t *testing.T) {
+	a := newTestApp()
+	var gotPw string
+	testErr := errors.New("connection refused")
+	a.connTest = func(c config.Connection, pw string) error {
+		gotPw = pw
+		return testErr
+	}
+	fillNewConn(a, "staging")
+
+	_, cmd := a.Update(keyOf("ctrl+s"))
+	if cmd == nil || a.form == nil || !a.form.Testing {
+		t.Fatal("ctrl+s should start the test and keep the form open")
+	}
+	if _, ok := a.cfg.Get("staging"); ok {
+		t.Fatal("nothing must be saved before the test passes")
+	}
+	if !strings.Contains(a.View(), "test de la connexion") {
+		t.Fatal("the form should say the test is running")
+	}
+	press(a, "j", "d") // keys are ignored while testing
+	if a.form.fields[0].value != "staging" {
+		t.Fatal("the form must be frozen during the test")
+	}
+
+	a.Update(cmd())
+	if gotPw != "s3cret" {
+		t.Fatalf("the test must use the typed password, got %q", gotPw)
+	}
+	if a.form == nil || a.form.Testing || !strings.Contains(a.form.Err, "connection refused") {
+		t.Fatalf("a failed test should come back in the form: %+v", a.form)
+	}
+	if _, ok := a.cfg.Get("staging"); ok || config.StoredPassword("staging") != "" {
+		t.Fatal("a failing connection must not be saved")
+	}
+	if !strings.Contains(a.View(), "connexion impossible") {
+		t.Fatal("the error should be displayed in the form")
+	}
+
+	// fixed: the test passes, the connection is saved and opened
+	testErr = nil
+	_, cmd = a.Update(keyOf("ctrl+s"))
+	_, next := a.Update(cmd())
+	defer config.DeleteStoredPassword("staging")
+	if a.form != nil {
+		t.Fatal("the form should close once the test passes")
+	}
+	if c, ok := a.cfg.Get("staging"); !ok || c.Host != "db.example.com" {
+		t.Fatal("the connection should be saved")
+	}
+	if config.StoredPassword("staging") != "s3cret" {
+		t.Fatal("the password should go to the keychain")
+	}
+	if next == nil || !a.busy {
+		t.Fatal("not connected yet: the tested connection should be opened")
+	}
+}
+
+// esc during the test goes back to editing; the late result is dropped.
+func TestConnFormTestCanceled(t *testing.T) {
+	a := newTestApp()
+	a.connTest = func(config.Connection, string) error { return nil }
+	fillNewConn(a, "late")
+	_, cmd := a.Update(keyOf("ctrl+s"))
+	press(a, "esc")
+	if a.form == nil || a.form.Testing {
+		t.Fatal("esc should cancel the test and keep the form")
+	}
+	a.Update(cmd())
+	if _, ok := a.cfg.Get("late"); ok || a.form == nil {
+		t.Fatal("the result of a canceled test must be ignored")
+	}
+}
+
+// A saved connection that fails to open brings the picker back on it.
+func TestConnectFailureReopensPicker(t *testing.T) {
+	a := newTestApp()
+	a.cfg.Connections = append(a.cfg.Connections, config.Connection{Name: "down", Host: "h", User: "u"})
+	a.Update(connectedMsg{connName: "down", err: errors.New("timeout")})
+	if !a.statusErr || a.modal == nil || a.modalPurp != purpConn {
+		t.Fatal("expected the error and the connection picker")
+	}
+	if it, ok := a.modal.current(); !ok || it.Value != "down" {
+		t.Fatalf("the cursor should be on the failing connection, got %+v", it)
+	}
+}
+
+func TestConnectionsSortedByLastOpened(t *testing.T) {
+	a := newTestApp()
+	a.cfg.Connections = []config.Connection{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}}
+	a.RestoreSession(&config.Session{Recent: []string{"c", "zombie", "b"}})
+	a.touchRecent("d")
+	a.openConnModal()
+	var got []string
+	for _, it := range a.modal.items {
+		got = append(got, it.Label)
+	}
+	if strings.Join(got, " ") != "d c b a" {
+		t.Fatalf("order = %v, want last opened first then config order", got)
 	}
 }

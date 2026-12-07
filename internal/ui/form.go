@@ -13,8 +13,12 @@ import (
 )
 
 // ConnForm is a classic form to create/edit a connection.
-// Normal mode: j/k move between fields, i/enter edits a field, ctrl+s saves,
+// Normal mode: j/k move between fields, i/enter edits a field, ctrl+s submits,
 // esc closes. Insert mode: type, esc back to normal.
+//
+// Submitting does not save: the app first tests the connection (Testing is
+// set meanwhile) and only saves when it opens. A failed test comes back in
+// Err and the form stays open to fix the values.
 type ConnForm struct {
 	OldName string // empty = new connection
 	old     config.Connection
@@ -30,7 +34,8 @@ type ConnForm struct {
 	dimStyle   lipgloss.Style
 	errStyle   lipgloss.Style
 
-	Err string
+	Err     string
+	Testing bool // a connection test is running: only esc (cancel) is handled
 }
 
 type formField struct {
@@ -43,7 +48,7 @@ type formField struct {
 
 const passwordField = 4
 
-// FormResult is emitted when the form closes.
+// FormResult is emitted when the form is canceled or submitted (ctrl+s).
 type FormResult struct {
 	Canceled bool
 	OldName  string
@@ -129,9 +134,16 @@ func (f *ConnForm) connection() (config.Connection, string) {
 	return c, ""
 }
 
-// Update handles a key; returns a non-nil result when the form should close.
+// Update handles a key; returns a non-nil result when the form is canceled
+// or submitted.
 func (f *ConnForm) Update(msg tea.KeyMsg) *FormResult {
 	key := msg.String()
+	if f.Testing {
+		if key == "esc" { // give up on the running test, back to editing
+			f.Testing = false
+		}
+		return nil
+	}
 	f.Err = ""
 
 	if key == "ctrl+s" {
@@ -228,11 +240,14 @@ func (f *ConnForm) View() string {
 
 	sb.WriteByte('\n')
 	if f.Err != "" {
-		sb.WriteString(f.errStyle.Render("✗ " + f.Err))
+		sb.WriteString(f.errStyle.Width(maxInt(20, f.width)).Render("✗ " + f.Err))
 		sb.WriteByte('\n')
 	}
 	hint := i18n.T("form.hint.normal")
-	if f.insert {
+	switch {
+	case f.Testing:
+		hint = i18n.T("form.hint.testing")
+	case f.insert:
 		hint = i18n.T("form.hint.insert")
 	}
 	sb.WriteString(f.dimStyle.Render(hint))

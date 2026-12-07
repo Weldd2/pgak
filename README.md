@@ -231,7 +231,21 @@ Several statements can be typed in the editor, separated by `;`. They run in ord
 
 ### Modals (selects, form)
 
-Fuzzy search in insert mode; `esc` switches to normal mode (`j`/`k`, `g`/`G`), `esc` again closes, `↵` validates, `/` or `i` restarts search.
+Selects open in normal mode, on the list:
+
+| Key | Action |
+|---|---|
+| `j` / `k` | move down / up (`g` / `G` first / last, `ctrl+d` / `ctrl+u` half page) |
+| `h` / `l` | scroll long lines sideways (`0` / `$` start / end) |
+| `↵` | pick the highlighted item |
+| `k` on the first item | go to the search bar, then `↵` to start typing (`/` or `i` from anywhere) |
+| `esc` | close |
+
+While searching (fuzzy), `↵` picks the top match, `↑` / `↓` move, `esc` goes back to the filtered list.
+
+Connections are listed by last opened first.
+
+The connection form (`n` new, `e` edit in the connection list) **tests the connection** on `ctrl+s`: it is saved only if it opens. Otherwise the error is shown and the form stays open to fix it. A saved connection that fails to open brings the list back, on that connection.
 
 ## Quick actions (`ctrl+t`)
 
@@ -506,7 +520,21 @@ On peut saisir plusieurs requêtes dans l'éditeur, séparées par `;`. Elles s'
 
 ### Modales (selects, formulaire)
 
-Recherche floue en mode insertion ; `esc` passe en mode normal (`j`/`k`, `g`/`G`), `esc` à nouveau ferme, `↵` valide, `/` ou `i` relance la recherche.
+Les selects s'ouvrent en mode normal, sur la liste :
+
+| Touche | Action |
+|---|---|
+| `j` / `k` | descendre / monter (`g` / `G` premier / dernier, `ctrl+d` / `ctrl+u` demi-page) |
+| `h` / `l` | défiler horizontalement les lignes longues (`0` / `$` début / fin) |
+| `↵` | choisir l'élément surligné |
+| `k` sur le premier élément | aller sur la barre de recherche, puis `↵` pour taper (`/` ou `i` depuis n'importe où) |
+| `esc` | fermer |
+
+Pendant la recherche (floue), `↵` choisit le premier résultat, `↑` / `↓` déplacent, `esc` revient à la liste filtrée.
+
+Les connexions sont listées de la plus récemment ouverte à la plus ancienne.
+
+Le formulaire de connexion (`n` nouvelle, `e` éditer dans la liste des connexions) **teste la connexion** au `ctrl+s` : elle n'est enregistrée que si elle s'ouvre. Sinon l'erreur est affichée et le formulaire reste ouvert pour corriger. Une connexion enregistrée qui échoue à l'ouverture ramène à la liste, sur cette connexion.
 
 ## Quick actions (`ctrl+t`)
 

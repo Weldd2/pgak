@@ -168,3 +168,19 @@ func TestLiveUpdateCell(t *testing.T) {
 		t.Fatalf("no pk in result: %v", err)
 	}
 }
+
+// Test opens then closes a connection with an explicit password; a wrong
+// port must come back as an error.
+func TestLiveConnectionTest(t *testing.T) {
+	if os.Getenv("PGAK_LIVE") != "1" {
+		t.Skip("PGAK_LIVE != 1")
+	}
+	c := config.Connection{Name: "probe", Host: "localhost", Port: 5432, User: os.Getenv("USER"), Database: "postgres"}
+	if err := Test(context.Background(), c, ""); err != nil {
+		t.Fatalf("a working connection should pass the test: %v", err)
+	}
+	c.Port = 1 // nothing listens there
+	if err := Test(context.Background(), c, ""); err == nil {
+		t.Fatal("an unreachable server should fail the test")
+	}
+}

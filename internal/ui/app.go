@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 
@@ -75,6 +76,10 @@ type App struct {
 	showHelp    string // help overlay (?): helpNone, helpResults or helpWindow
 	confirmQuit bool   // quit confirmation overlay (q)
 
+	recent   []string                                         // connection names, last opened first
+	connTest func(c config.Connection, password string) error // tests a connection before it is saved
+	testSeq  int                                              // id of the running form test (stale results are dropped)
+
 	initialConn string // --connexion or restored session: connect at startup
 	initialDB   string // database to open at startup (restored session)
 
@@ -94,6 +99,9 @@ func NewApp(cfg *config.Config, hist *history.History) *App {
 		ed:     editor.New(),
 		res:    NewResults(),
 		schema: "public",
+		connTest: func(c config.Connection, password string) error {
+			return db.Test(context.Background(), c, password)
+		},
 	}
 	return a
 }
@@ -108,6 +116,7 @@ func (a *App) RestoreSession(s *config.Session) {
 	if s == nil {
 		return
 	}
+	a.recent = s.Recent
 	if a.initialConn == "" && s.Connection != "" {
 		if _, ok := a.cfg.Get(s.Connection); ok {
 			a.initialConn = s.Connection
@@ -129,6 +138,7 @@ func (a *App) saveSession() {
 		Database:   a.database,
 		Schema:     a.schema,
 		Query:      a.ed.Value(),
+		Recent:     a.recent,
 	}
 	if err := s.Save(); err != nil {
 		log.Printf("session: sauvegarde: %v", err)
@@ -166,6 +176,75 @@ func (a *App) Init() tea.Cmd {
 }
 
 // ------------------------------------------------------------ async msgs
+
+// connTestMsg is the outcome of the mandatory test run when the connection
+// form is submitted.
+type connTestMsg struct {
+	seq int
+	res *FormResult
+	err error
+}
+
+// connTestCmd tries to open the connection described by the form, with the
+// typed password (nothing is saved yet).
+func (a *App) connTestCmd(res *FormResult) tea.Cmd {
+	a.testSeq++
+	seq, test := a.testSeq, a.connTest
+	return func() tea.Msg {
+		c, pw := res.Conn, res.Password
+		if pw == "" && c.PasswordEnv != "" {
+			pw = os.Getenv(c.PasswordEnv) // same fallback as a real connection
+		}
+		log.Printf("test connexion: name=%s host=%s port=%d user=%s db=%s sslmode=%s",
+			c.Name, c.Host, c.Port, c.User, c.Database, c.SSLMode)
+		err := test(c, pw)
+		if err != nil {
+			log.Printf("test connexion: échec: %v", err)
+		}
+		return connTestMsg{seq: seq, res: res, err: err}
+	}
+}
+
+// saveConnection stores a connection whose test passed, then opens it when
+// it is the active one or when nothing is connected yet.
+func (a *App) saveConnection(res *FormResult) (tea.Model, tea.Cmd) {
+	a.cfg.Upsert(res.OldName, res.Conn)
+	if res.OldName != "" && res.OldName != res.Conn.Name {
+		_ = config.DeleteStoredPassword(res.OldName)
+		for i, n := range a.recent {
+			if n == res.OldName {
+				a.recent[i] = res.Conn.Name
+			}
+		}
+	}
+	if err := a.cfg.Save(); err != nil {
+		a.setErr(fmt.Sprintf(i18n.T("status.error.configsave"), err.Error()))
+	} else if err := config.SetStoredPassword(res.Conn.Name, res.Password); err != nil {
+		a.setErr(fmt.Sprintf(i18n.T("status.error.keychain"), err.Error()))
+	} else {
+		a.setOK(fmt.Sprintf(i18n.T("status.saved"), res.Conn.Name))
+	}
+	switch {
+	case res.OldName != "" && res.OldName == a.connName: // edited the active one
+		a.busy = true
+		return a, connectCmd(res.Conn, a.database)
+	case a.client == nil: // not connected yet: it just passed the test, open it
+		a.busy = true
+		return a, connectCmd(res.Conn, "")
+	}
+	return a, nil
+}
+
+// touchRecent moves a connection to the front of the last-opened list.
+func (a *App) touchRecent(name string) {
+	out := []string{name}
+	for _, n := range a.recent {
+		if n != name {
+			out = append(out, n)
+		}
+	}
+	a.recent = out
+}
 
 type connectedMsg struct {
 	client    *db.Client
@@ -348,6 +427,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.busy = false
 		if msg.err != nil {
 			a.setErr(fmt.Sprintf("connexion « %s » : %v", msg.connName, msg.err))
+			// not connected to anything: back to the picker, on the failing
+			// connection, so it can be edited (e) or another one chosen
+			if a.client == nil && a.modal == nil && a.form == nil && len(a.cfg.Connections) > 0 {
+				a.openConnModal()
+				a.modal.Select(msg.connName)
+			}
 			return a, nil
 		}
 		if a.client != nil {
@@ -367,7 +452,21 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.updateBanner()
 		a.setOK(fmt.Sprintf(i18n.T("status.connected"), msg.connName, a.database))
+		a.touchRecent(msg.connName)
+		a.saveSession()
 		return a, completionsCmd(a.client, a.schema)
+
+	case connTestMsg:
+		if a.form == nil || !a.form.Testing || msg.seq != a.testSeq {
+			return a, nil // form closed or test canceled meanwhile
+		}
+		a.form.Testing = false
+		if msg.err != nil {
+			a.form.Err = fmt.Sprintf(i18n.T("form.error.test"), msg.err.Error())
+			return a, nil
+		}
+		a.form = nil
+		return a.saveConnection(msg.res)
 
 	case completionsMsg:
 		if msg.err != nil {
@@ -527,28 +626,13 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// ----- form modal
 	if a.form != nil {
 		if res := a.form.Update(msg); res != nil {
-			a.form = nil
 			if !res.Canceled {
-				a.cfg.Upsert(res.OldName, res.Conn)
-				if res.OldName != "" && res.OldName != res.Conn.Name {
-					_ = config.DeleteStoredPassword(res.OldName)
-				}
-				if err := a.cfg.Save(); err != nil {
-					a.setErr(fmt.Sprintf(i18n.T("status.error.configsave"), err.Error()))
-				} else if err := config.SetStoredPassword(res.Conn.Name, res.Password); err != nil {
-					a.setErr(fmt.Sprintf(i18n.T("status.error.keychain"), err.Error()))
-				} else {
-					a.setOK(fmt.Sprintf(i18n.T("status.saved"), res.Conn.Name))
-				}
-				// reconnect if we edited the active connection
-				if res.OldName != "" && res.OldName == a.connName {
-					a.busy = true
-					return a, connectCmd(res.Conn, a.database)
-				}
-				if a.client == nil {
-					a.openConnModal()
-				}
-			} else if a.client == nil && a.modal == nil {
+				// mandatory test: the form stays open until it passes
+				a.form.Testing = true
+				return a, a.connTestCmd(res)
+			}
+			a.form = nil
+			if a.client == nil && a.modal == nil {
 				a.openConnModal()
 			}
 		}
@@ -896,8 +980,20 @@ func (a *App) modalWidth() int  { return clampInt(a.width-20, 30, 90) }
 func (a *App) modalHeight() int { return clampInt(a.height-8, 8, 24) }
 
 func (a *App) openConnModal() {
-	items := make([]SelectItem, len(a.cfg.Connections))
-	for i, c := range a.cfg.Connections {
+	// last opened first; the ones never opened keep the config order after
+	rank := func(name string) int {
+		for i, n := range a.recent {
+			if n == name {
+				return i
+			}
+		}
+		return len(a.recent)
+	}
+	conns := append([]config.Connection(nil), a.cfg.Connections...)
+	sort.SliceStable(conns, func(i, j int) bool { return rank(conns[i].Name) < rank(conns[j].Name) })
+
+	items := make([]SelectItem, len(conns))
+	for i, c := range conns {
 		items[i] = SelectItem{
 			Label: c.Name,
 			Desc:  fmt.Sprintf("%s@%s:%d", c.User, c.Host, defaultPort(c.Port)),
@@ -1027,6 +1123,12 @@ func (a *App) handleModalResult(res *SelectResult) (tea.Model, tea.Cmd) {
 				name := res.Item.Value.(string)
 				a.cfg.Delete(name)
 				_ = config.DeleteStoredPassword(name)
+				for i, n := range a.recent {
+					if n == name {
+						a.recent = append(a.recent[:i], a.recent[i+1:]...)
+						break
+					}
+				}
 				if err := a.cfg.Save(); err != nil {
 					a.setErr(fmt.Sprintf(i18n.T("status.error.configsave"), err.Error()))
 				} else {

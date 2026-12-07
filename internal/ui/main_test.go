@@ -9,5 +9,14 @@ import (
 
 func TestMain(m *testing.M) {
 	config.UseMemoryKeyring() // never touch the real OS keychain in tests
-	os.Exit(m.Run())
+	// nor the real config / session files (os.UserConfigDir follows these)
+	tmp, err := os.MkdirTemp("", "pgak-test")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("HOME", tmp)
+	os.Setenv("XDG_CONFIG_HOME", tmp)
+	code := m.Run()
+	os.RemoveAll(tmp)
+	os.Exit(code)
 }

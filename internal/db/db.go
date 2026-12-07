@@ -35,7 +35,21 @@ type Client struct {
 
 // Connect opens a connection to the given database of a saved connection.
 func Connect(ctx context.Context, c config.Connection, database string) (*Client, error) {
-	dsn := c.DSN(database)
+	return connect(ctx, c, database, c.DSN(database))
+}
+
+// Test checks that a connection being edited actually opens, with the given
+// password (the one typed in the form, not saved yet).
+func Test(ctx context.Context, c config.Connection, password string) error {
+	client, err := connect(ctx, c, "", c.DSNWith("", password))
+	if err != nil {
+		return err
+	}
+	client.Close(ctx)
+	return nil
+}
+
+func connect(ctx context.Context, c config.Connection, database, dsn string) (*Client, error) {
 	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, err

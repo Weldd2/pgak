@@ -108,6 +108,42 @@ func TestWindowSelectionMode(t *testing.T) {
 	a.View()
 }
 
+// The header has no focus step: once selected, h/l pick the item, enter
+// opens its picker and j goes straight down to the editor.
+func TestHeaderNeedsNoFocus(t *testing.T) {
+	a := newTestApp()
+	press(a, "k")
+	if a.zone != ZoneHeader || a.headerSel != 0 {
+		t.Fatalf("k: zone=%d sel=%d", a.zone, a.headerSel)
+	}
+	press(a, "l", "l", "l") // clamped on schema
+	if a.zone != ZoneHeader || a.headerSel != 2 {
+		t.Fatalf("lll: zone=%d sel=%d", a.zone, a.headerSel)
+	}
+	press(a, "h")
+	if a.headerSel != 1 {
+		t.Fatalf("h: sel=%d", a.headerSel)
+	}
+	a.View()
+	press(a, "0", "enter")
+	if a.modal == nil || a.modalPurp != purpConn {
+		t.Fatal("enter should open the connection picker without focusing first")
+	}
+	press(a, "esc", "esc")
+	if a.modal != nil || a.zone != ZoneHeader || a.focused {
+		t.Fatalf("after modal: modal=%v zone=%d focused=%v", a.modal != nil, a.zone, a.focused)
+	}
+	press(a, "j")
+	if a.zone != ZoneEditor || a.focused {
+		t.Fatalf("j: zone=%d focused=%v", a.zone, a.focused)
+	}
+	// reached with tab from a focused zone, the header still drops the focus
+	press(a, "enter", "tab", "tab", "j")
+	if a.zone != ZoneEditor || a.focused {
+		t.Fatalf("tab tab j: zone=%d focused=%v", a.zone, a.focused)
+	}
+}
+
 func TestEscFromEditorModes(t *testing.T) {
 	a := newTestApp()
 	press(a, "enter")  // focus editor

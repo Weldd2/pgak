@@ -13,6 +13,9 @@ type Session struct {
 	Database   string `json:"database,omitempty"`
 	Schema     string `json:"schema,omitempty"`
 	Query      string `json:"query,omitempty"`
+	// Recent lists the connection names by last successful opening, most
+	// recent first: the connection picker is sorted with it.
+	Recent []string `json:"recent,omitempty"`
 }
 
 // SessionPath returns the session file path.

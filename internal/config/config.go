@@ -38,6 +38,12 @@ func (c Connection) Password() string {
 // connection's default database, then to "postgres"). Values are quoted so
 // spaces and special characters are safe.
 func (c Connection) DSN(database string) string {
+	return c.DSNWith(database, c.Password())
+}
+
+// DSNWith is DSN with an explicit password instead of the stored one: used
+// to test a connection being edited, before anything is saved.
+func (c Connection) DSNWith(database, password string) string {
 	db := database
 	if db == "" {
 		db = c.Database
@@ -60,8 +66,8 @@ func (c Connection) DSN(database string) string {
 		kv("dbname", db),
 		kv("sslmode", ssl),
 	}
-	if pw := c.Password(); pw != "" {
-		parts = append(parts, kv("password", pw))
+	if password != "" {
+		parts = append(parts, kv("password", password))
 	}
 	return strings.Join(parts, " ")
 }

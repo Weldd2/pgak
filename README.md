@@ -1,5 +1,7 @@
 # pgak
 
+**English** · [Français](#pgak-français)
+
 PostgreSQL TUI navigator for multi-environment workflows, 100% keyboard-driven with vim keybindings.
 
 ```
@@ -19,7 +21,52 @@ The focused zone automatically expands.
 
 ## Installation
 
+pgak is a single binary. You only need [Go](https://go.dev/dl/) 1.21 or newer (the exact toolchain is downloaded automatically).
+
+### 1. Install Go
+
+| OS | Command |
+|---|---|
+| macOS | `brew install go` ([Homebrew](https://brew.sh)) |
+| Debian / Ubuntu | `sudo apt install golang-go` |
+| Arch | `sudo pacman -S go` |
+| Windows | `winget install GoLang.Go` |
+
+Or grab an installer from [go.dev/dl](https://go.dev/dl/).
+
+### 2. Install pgak
+
 ```sh
+go install github.com/Weldd2/pgak@latest
+```
+
+The binary lands in `~/go/bin`. If `pgak` is not found afterwards, add that folder to your `PATH`:
+
+```sh
+# macOS (zsh) — use ~/.bashrc with bash
+echo 'export PATH="$PATH:$(go env GOPATH)/bin"' >> ~/.zshrc && source ~/.zshrc
+```
+
+### 3. Run it
+
+```sh
+pgak
+```
+
+The connection picker opens: create your first connection from the form (host, port, user, database, password). The password is stored in the OS keychain — on macOS, the Keychain may ask you to allow access. Then type a query and press `ctrl+e`; `?` shows the help.
+
+### Update / uninstall
+
+```sh
+go install github.com/Weldd2/pgak@latest   # update
+rm "$(go env GOPATH)/bin/pgak"             # uninstall
+```
+
+### Build from source
+
+```sh
+git clone https://github.com/Weldd2/pgak.git
+cd pgak
 go build -o pgak .
 ./pgak
 ```
@@ -224,6 +271,8 @@ PGAK_LIVE=1 go test ./...     # + integration tests (local postgres required)
 
 # pgak (Français)
 
+[English](#pgak) · **Français**
+
 TUI de navigation PostgreSQL multi-environnements, 100 % pilotable au clavier avec des keybinds vim.
 
 ```
@@ -243,7 +292,52 @@ La zone qui a le focus s'agrandit automatiquement.
 
 ## Installation
 
+pgak tient en un seul binaire. Il suffit d'avoir [Go](https://go.dev/dl/) 1.21 ou plus récent (la bonne toolchain est téléchargée automatiquement).
+
+### 1. Installer Go
+
+| OS | Commande |
+|---|---|
+| macOS | `brew install go` ([Homebrew](https://brew.sh)) |
+| Debian / Ubuntu | `sudo apt install golang-go` |
+| Arch | `sudo pacman -S go` |
+| Windows | `winget install GoLang.Go` |
+
+Ou via un installeur depuis [go.dev/dl](https://go.dev/dl/).
+
+### 2. Installer pgak
+
 ```sh
+go install github.com/Weldd2/pgak@latest
+```
+
+Le binaire est placé dans `~/go/bin`. Si `pgak` est introuvable ensuite, ajoutez ce dossier au `PATH` :
+
+```sh
+# macOS (zsh) — utiliser ~/.bashrc avec bash
+echo 'export PATH="$PATH:$(go env GOPATH)/bin"' >> ~/.zshrc && source ~/.zshrc
+```
+
+### 3. Lancer
+
+```sh
+pgak
+```
+
+Le sélecteur de connexions s'ouvre : créez votre première connexion depuis le formulaire (hôte, port, utilisateur, base, mot de passe). Le mot de passe est stocké dans le trousseau du système — sur macOS, le Trousseau peut demander d'autoriser l'accès. Tapez ensuite une requête et faites `ctrl+e` ; `?` affiche l'aide.
+
+### Mise à jour / désinstallation
+
+```sh
+go install github.com/Weldd2/pgak@latest   # mise à jour
+rm "$(go env GOPATH)/bin/pgak"             # désinstallation
+```
+
+### Compiler depuis les sources
+
+```sh
+git clone https://github.com/Weldd2/pgak.git
+cd pgak
 go build -o pgak .
 ./pgak
 ```

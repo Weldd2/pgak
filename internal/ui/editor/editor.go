@@ -347,8 +347,45 @@ func (e *Editor) redo() {
 	e.clamp()
 }
 
+// System clipboard access, swappable for an in-memory one in tests.
+var (
+	readClipboard  = clipboard.ReadAll
+	writeClipboard = clipboard.WriteAll
+)
+
+// UseMemoryClipboard swaps the system clipboard for an in-memory one (tests).
+func UseMemoryClipboard() {
+	var mem string
+	readClipboard = func() (string, error) { return mem, nil }
+	writeClipboard = func(s string) error { mem = s; return nil }
+}
+
 func (e *Editor) yankToClipboard(text string) {
-	_ = clipboard.WriteAll(text)
+	_ = writeClipboard(text)
+}
+
+// syncReg loads the system clipboard into the register before a paste, so
+// that p puts what was copied anywhere — another application, the results
+// grid — like vim with clipboard=unnamed. Text ending with a newline is
+// pasted linewise. An unchanged clipboard keeps the register as it is (and
+// with it the linewise flag of the last yank).
+func (e *Editor) syncReg() {
+	text, err := readClipboard()
+	if err != nil || text == "" {
+		return
+	}
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	if text == e.reg.text {
+		return
+	}
+	if trimmed := strings.TrimSuffix(text, "\n"); trimmed != text && trimmed != "" {
+		if trimmed == e.reg.text && e.reg.linewise {
+			return
+		}
+		e.reg = register{trimmed, true}
+		return
+	}
+	e.reg = register{text, false}
 }
 
 func (e *Editor) setReg(text string, linewise bool) {

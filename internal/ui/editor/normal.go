@@ -681,6 +681,7 @@ func (e *Editor) insertAt(p pos, text string) pos {
 // paste puts the register after/before the cursor n times. cursorAfter
 // (gp/gP) leaves the cursor just after the pasted text.
 func (e *Editor) paste(after, cursorAfter bool, n int) {
+	e.syncReg()
 	if e.reg.text == "" {
 		return
 	}

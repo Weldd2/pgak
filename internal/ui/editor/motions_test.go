@@ -638,3 +638,43 @@ func TestSpaceAndBackspaceMotions(t *testing.T) {
 	press(e, "d", "space")
 	wantValue(t, e, "ac", "d<space>")
 }
+
+// p puts the system clipboard, whatever copied it (another application, the
+// results grid), in normal and in visual mode.
+func TestPasteFromSystemClipboard(t *testing.T) {
+	e := newEd("select old from t")
+	_ = writeClipboard("new")
+	press(e, "w", "v", "i", "w", "p")
+	wantValue(t, e, "select new from t", "visual p pastes the clipboard")
+	if got, _ := readClipboard(); got != "old" {
+		t.Fatalf("visual p should leave the replaced text in the clipboard, got %q", got)
+	}
+
+	// P replaces without touching the clipboard: it can be pasted again
+	e = newEd("a b")
+	_ = writeClipboard("X")
+	press(e, "v", "P", "w", "v", "P")
+	wantValue(t, e, "X X", "visual P keeps the clipboard")
+
+	// normal mode, and a yank made in the editor still wins when it is the
+	// last thing copied
+	e = newEd("one")
+	_ = writeClipboard(" two")
+	press(e, "$", "p")
+	wantValue(t, e, "one two", "normal p pastes the clipboard")
+	press(e, "0", "y", "i", "w", "$", "p")
+	wantValue(t, e, "one twoone", "p after a yank pastes the yank")
+
+	// text ending with a newline is put as lines; \r\n is normalised
+	e = newEd("a\nc")
+	_ = writeClipboard("b1\r\nb2\r\n")
+	press(e, "p")
+	wantValue(t, e, "a\nb1\nb2\nc", "clipboard lines are pasted linewise")
+	press(e, "V", "p")
+	wantValue(t, e, "a\nb1\nb2\nb2\nc", "V p replaces the line with the clipboard lines")
+
+	// yy then p stays linewise although the clipboard holds no newline
+	e = newEd("x\ny")
+	press(e, "y", "y", "p")
+	wantValue(t, e, "x\nx\ny", "yy p stays linewise")
+}

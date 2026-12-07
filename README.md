@@ -66,12 +66,14 @@ At launch, pgak is in **window mode**: navigate between the three windows with v
 | `h j k l` | move between windows |
 | `g` / `G` | first / last window |
 | `1` `2` `3` | jump to window n |
-| `↵` / `i` | focus the selected window |
+| `↵` / `i` | focus the selected window (query, results) |
 | `q` | quit |
 
 Once in a window, `esc` (in normal mode) returns to window mode. In the editor, `esc` unwinds vim modes: insert → normal → window mode.
 
-The selected window has a yellow border; the focused window takes its zone color (blue / red / green) and expands.
+The selected window has a yellow border; the focused window takes its zone color (red / green) and expands; the header turns blue as soon as it is selected.
+
+The header (connection / database / schema) has no focus step: as soon as it is selected, `h` / `l` pick an item, `↵` opens its picker and `j` goes back down to the query.
 
 ### Global
 
@@ -288,12 +290,14 @@ Au lancement, pgak est en **mode fenêtre** : on se déplace entre les trois fen
 | `h j k l` | se déplacer entre les fenêtres |
 | `g` / `G` | première / dernière fenêtre |
 | `1` `2` `3` | aller à la fenêtre n |
-| `↵` / `i` | donner le focus à la fenêtre sélectionnée |
+| `↵` / `i` | donner le focus à la fenêtre sélectionnée (requête, résultats) |
 | `q` | quitter |
 
 Une fois dans une fenêtre, `esc` (en mode normal) revient au mode fenêtre. Dans l'éditeur, `esc` dépile d'abord les modes vim : insertion → normal → mode fenêtre.
 
-La fenêtre sélectionnée a une bordure jaune ; la fenêtre focus prend la couleur de sa zone (bleu / rouge / vert) et s'agrandit.
+La fenêtre sélectionnée a une bordure jaune ; la fenêtre focus prend la couleur de sa zone (rouge / vert) et s'agrandit ; l'en-tête passe en bleu dès qu'il est sélectionné.
+
+L'en-tête (connexion / base / schéma) n'a pas d'étape de focus : dès qu'il est sélectionné, `h` / `l` choisissent un élément, `↵` ouvre son sélecteur et `j` redescend à la requête.
 
 ### Global
 

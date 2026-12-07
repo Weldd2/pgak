@@ -597,6 +597,26 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	// ----- header: never takes the focus. It has no vertical action, so h/l
+	// pick connection / database / schema right away and ↵ opens the picker.
+	if a.zone == ZoneHeader {
+		switch key {
+		case "j", "down", "2":
+			a.leaveHeader(ZoneEditor)
+		case "G", "3":
+			a.leaveHeader(ZoneResults)
+		case "?":
+			a.showHelp = helpWindow
+		case "q":
+			a.confirmQuit = true
+		case "Q":
+			return a.quit()
+		default:
+			a.handleHeaderKey(key)
+		}
+		return a, nil
+	}
+
 	// ----- window-selection mode: hjkl move, enter focuses
 	if !a.focused {
 		switch key {
@@ -610,23 +630,18 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if a.zone > ZoneHeader {
 				a.setZone(a.zone - 1)
 			}
-		case "g":
+		case "g", "1":
 			a.setZone(ZoneHeader)
-		case "G":
+		case "G", "3":
 			a.setZone(ZoneResults)
-		case "1":
-			a.setZone(ZoneHeader)
 		case "2":
 			a.setZone(ZoneEditor)
-		case "3":
-			a.setZone(ZoneResults)
 		case "?":
 			a.showHelp = helpWindow
 		case "q":
 			a.confirmQuit = true
 		case "Q":
 			return a.quit()
-		case "esc":
 		}
 		return a, nil
 	}
@@ -634,9 +649,6 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// ----- focused zone: esc (in normal mode) returns to window selection
 	if key == "esc" {
 		switch a.zone {
-		case ZoneHeader:
-			a.setFocused(false)
-			return a, nil
 		case ZoneEditor:
 			if a.ed.Mode() == editor.Normal && a.ed.PendingKeys() == "" {
 				a.setFocused(false)
@@ -684,8 +696,6 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// ----- zone dispatch
 	switch a.zone {
-	case ZoneHeader:
-		a.handleHeaderKey(key)
 	case ZoneEditor:
 		a.ed.Update(msg)
 	case ZoneResults:
@@ -713,6 +723,13 @@ func (a *App) setZone(z Zone) {
 	a.res.CancelEdit()
 	a.zone = z
 	a.layout()
+}
+
+// leaveHeader moves from the header to another zone, back in
+// window-selection mode (the header itself never holds the focus).
+func (a *App) leaveHeader(z Zone) {
+	a.focused = false
+	a.setZone(z)
 }
 
 func (a *App) setFocused(b bool) {

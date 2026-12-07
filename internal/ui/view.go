@@ -25,6 +25,8 @@ var (
 	statusBad = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
 	dimText   = lipgloss.NewStyle().Foreground(colDim)
 	accText   = lipgloss.NewStyle().Foreground(colAccent)
+	// selected header item (connection / database / schema)
+	headerSelStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("235")).Background(colAccent)
 
 	modeStyleNormal = lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("68")).Foreground(lipgloss.Color("231")).Padding(0, 1)
 	modeStyleInsert = lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("71")).Foreground(lipgloss.Color("231")).Padding(0, 1)
@@ -50,9 +52,6 @@ func (a *App) zoneHeights() (int, int, int) {
 		usable = 12
 	}
 	headerH := 3
-	if a.focused && a.zone == ZoneHeader {
-		headerH = 7
-	}
 	rest := usable - headerH
 	var edH int
 	switch {
@@ -72,8 +71,8 @@ func (a *App) zoneHeights() (int, int, int) {
 func (a *App) borderStyleFor(z Zone) (lipgloss.Style, lipgloss.Style) {
 	if a.zone == z {
 		c := colAccent // selected in window-selection mode
-		if a.focused {
-			c = zoneColor(z) // focused
+		if a.focused || z == ZoneHeader {
+			c = zoneColor(z) // focused (the header is active as soon as selected)
 		}
 		return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(c),
 			lipgloss.NewStyle().Foreground(c).Bold(true)
@@ -112,38 +111,23 @@ func orDash(s string) string {
 
 func (a *App) headerView(totalH int) string {
 	w := maxInt(10, a.width-4)
-	focused := a.focused && a.zone == ZoneHeader
+	active := a.zone == ZoneHeader // no focus step: selected = active
 
 	border, _ := a.borderStyleFor(ZoneHeader)
 
 	labels := []string{i18n.T("header.connection"), i18n.T("header.database"), i18n.T("header.schema")}
 	values := []string{orDash(a.connName), orDash(a.database), orDash(a.schema)}
 
-	if !focused {
-		segs := make([]string, 3)
-		for i := range labels {
-			segs[i] = dimText.Render(labels[i]+": ") + accText.Render(values[i])
-		}
-		line := truncLine(strings.Join(segs, dimText.Render("  │  ")), w)
-		return border.Width(w + 2).Render(" " + line)
-	}
-
-	// focused: three boxes side by side, selected one highlighted
-	boxW := (w - 6) / 3
-	boxes := make([]string, 3)
+	segs := make([]string, 3)
 	for i := range labels {
-		bs := dimBorder
-		lab := dimText.Render(labels[i])
-		if i == a.headerSel {
-			bs = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colAccent)
-			lab = accText.Bold(true).Render(labels[i])
+		if active && i == a.headerSel {
+			segs[i] = headerSelStyle.Render(labels[i] + ": " + values[i])
+			continue
 		}
-		content := lab + "\n" + truncLine(values[i], boxW-2)
-		boxes[i] = bs.Width(boxW).Render(content)
+		segs[i] = dimText.Render(labels[i]+": ") + accText.Render(values[i])
 	}
-	row := lipgloss.JoinHorizontal(lipgloss.Top, boxes...)
-	hint := dimText.Render(i18n.T("header.hint"))
-	return border.Width(w + 2).Render(lipgloss.JoinVertical(lipgloss.Left, row, hint))
+	line := truncLine(strings.Join(segs, dimText.Render("  │  ")), w)
+	return border.Width(w + 2).Render(" " + line)
 }
 
 func (a *App) zoneBox(z Zone, title, content string, totalH int) string {
@@ -311,6 +295,7 @@ func windowHelp() string {
 		section.Render(i18n.T("window.help.navigation")),
 		i18n.T("window.help.nav.move"),
 		i18n.T("window.help.nav.focus"),
+		i18n.T("window.help.nav.header"),
 		i18n.T("window.help.nav.cycle"),
 		"",
 		section.Render(i18n.T("window.help.global")),
@@ -337,7 +322,7 @@ func (a *App) statusBar() string {
 	case inModal:
 		mode = i18n.T("mode.normal")
 		modeStyle = modeStyleNormal
-	case !a.focused:
+	case !a.focused || a.zone == ZoneHeader:
 		mode = i18n.T("mode.window")
 		modeStyle = modeStyleWindow
 	case a.zone == ZoneEditor && a.ed.Mode() == editor.Insert,
@@ -384,6 +369,8 @@ func (a *App) statusBar() string {
 	switch {
 	case inModal:
 		hints = i18n.T("statusbar.hints.modal")
+	case a.zone == ZoneHeader:
+		hints = i18n.T("statusbar.hints.header")
 	case !a.focused:
 		hints = i18n.T("statusbar.hints.window")
 	case a.zone == ZoneResults && a.res.Editing():

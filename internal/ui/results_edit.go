@@ -6,7 +6,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/mattn/go-runewidth"
 
-	"pgak/internal/i18n"
+	"github.com/Weldd2/pgak/internal/i18n"
 )
 
 // CellEdit is a committed cell edition, to be applied by the app.

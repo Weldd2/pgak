@@ -5,8 +5,8 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
-	"pgak/internal/i18n"
-	"pgak/internal/ui/editor"
+	"github.com/Weldd2/pgak/internal/i18n"
+	"github.com/Weldd2/pgak/internal/ui/editor"
 )
 
 var (

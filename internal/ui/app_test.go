@@ -8,10 +8,10 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"pgak/internal/config"
-	"pgak/internal/db"
-	"pgak/internal/history"
-	"pgak/internal/i18n"
+	"github.com/Weldd2/pgak/internal/config"
+	"github.com/Weldd2/pgak/internal/db"
+	"github.com/Weldd2/pgak/internal/history"
+	"github.com/Weldd2/pgak/internal/i18n"
 )
 
 func newTestApp() *App {

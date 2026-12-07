@@ -11,7 +11,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
 
-	"pgak/internal/i18n"
+	"github.com/Weldd2/pgak/internal/i18n"
 )
 
 // Results is a vim-navigable table of query results.

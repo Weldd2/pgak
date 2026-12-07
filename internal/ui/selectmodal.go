@@ -6,7 +6,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"pgak/internal/i18n"
+	"github.com/Weldd2/pgak/internal/i18n"
 )
 
 // SelectItem is an entry of a searchable select list.

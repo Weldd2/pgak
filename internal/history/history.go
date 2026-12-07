@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"pgak/internal/config"
+	"github.com/Weldd2/pgak/internal/config"
 )
 
 const maxEntries = 500

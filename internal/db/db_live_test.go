@@ -8,7 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"pgak/internal/config"
+	"github.com/Weldd2/pgak/internal/config"
 )
 
 // Live test against a local postgres. Run with: PGAK_LIVE=1 go test ./internal/db

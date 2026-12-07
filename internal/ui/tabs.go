@@ -7,7 +7,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
 
-	"pgak/internal/db"
+	"github.com/Weldd2/pgak/internal/db"
 )
 
 // resultTab is one result set (or error) of a multi-statement run.

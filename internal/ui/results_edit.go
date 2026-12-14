@@ -6,6 +6,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/mattn/go-runewidth"
 
+	"github.com/Weldd2/pgak/internal/db"
 	"github.com/Weldd2/pgak/internal/i18n"
 )
 
@@ -61,10 +62,14 @@ func (r *Results) startEdit(keep bool) {
 func (r *Results) updateEdit(msg tea.KeyMsg) {
 	switch msg.String() {
 	case "enter":
+		v := string(r.editBuf)
+		if strings.EqualFold(strings.TrimSpace(v), db.NullLiteral) { // null, Null…
+			v = db.NullLiteral
+		}
 		if r.onDraft() { // local until the row is inserted
-			r.setDraftCell(r.curCol, string(r.editBuf))
+			r.setDraftCell(r.curCol, v)
 		} else {
-			r.edit = &CellEdit{Row: r.curRow, Col: r.curCol, Value: string(r.editBuf)}
+			r.edit = &CellEdit{Row: r.curRow, Col: r.curCol, Value: v}
 		}
 		r.CancelEdit()
 	case "esc":

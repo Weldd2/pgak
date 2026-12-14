@@ -3,8 +3,12 @@ package db
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"reflect"
+	"sort"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -182,5 +186,203 @@ func TestLiveConnectionTest(t *testing.T) {
 	c.Port = 1 // nothing listens there
 	if err := Test(context.Background(), c, ""); err == nil {
 		t.Fatal("an unreachable server should fail the test")
+	}
+}
+
+func liveClient(t *testing.T) *Client {
+	t.Helper()
+	if os.Getenv("PGAK_LIVE") != "1" {
+		t.Skip("PGAK_LIVE != 1")
+	}
+	c := config.Connection{Name: "local", Host: "localhost", Port: 5432, User: os.Getenv("USER")}
+	client, err := Connect(context.Background(), c, "postgres")
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { client.Close(context.Background()) })
+	return client
+}
+
+// A canceled statement fails fast and leaves the session usable.
+func TestLiveCancel(t *testing.T) {
+	client := liveClient(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err := client.Query(ctx, "SELECT pg_sleep(30)")
+	if !IsCanceled(err) {
+		t.Fatalf("expected a canceled statement, got %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("cancel took %s", d)
+	}
+	res, err := client.Query(context.Background(), "SELECT 1")
+	if err != nil || len(res.Rows) != 1 {
+		t.Fatalf("session unusable after cancel: %v", err)
+	}
+}
+
+// MaxRows keeps the first rows only and the session stays usable, in and out
+// of a transaction (where the statement must not be canceled).
+func TestLiveMaxRows(t *testing.T) {
+	client := liveClient(t)
+	client.MaxRows = 10
+	ctx := context.Background()
+	res, err := client.Query(ctx, "SELECT g FROM generate_series(1, 5000000) g")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if len(res.Rows) != 10 || !res.Truncated || !res.IsSelect {
+		t.Fatalf("rows=%d truncated=%v select=%v", len(res.Rows), res.Truncated, res.IsSelect)
+	}
+	res, err = client.Query(ctx, "SELECT g FROM generate_series(1, 10) g")
+	if err != nil || len(res.Rows) != 10 || res.Truncated {
+		t.Fatalf("exact fit: %v %+v", err, res)
+	}
+	if _, err := client.Query(ctx, "BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	if client.TxStatus() != TxActive {
+		t.Fatalf("tx status %c", client.TxStatus())
+	}
+	if res, err = client.Query(ctx, "SELECT g FROM generate_series(1, 1000) g"); err != nil || !res.Truncated {
+		t.Fatalf("in tx: %v", err)
+	}
+	if client.TxStatus() != TxActive {
+		t.Fatalf("truncation aborted the transaction: %c", client.TxStatus())
+	}
+	// a failed transaction still accepts ROLLBACK through SetSearchPath + Query
+	if _, err := client.Query(ctx, "SELECT 1/0"); err == nil {
+		t.Fatal("expected an error")
+	}
+	if client.TxStatus() != TxFailed {
+		t.Fatalf("tx status %c", client.TxStatus())
+	}
+	if err := client.SetSearchPath(ctx, "public"); err != nil {
+		t.Fatalf("search_path in failed tx: %v", err)
+	}
+	if _, err := client.Query(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	if client.TxStatus() != TxIdle {
+		t.Fatalf("tx status %c", client.TxStatus())
+	}
+}
+
+// A lost connection is reported as such and reopened by the next call.
+func TestLiveReconnect(t *testing.T) {
+	client := liveClient(t)
+	ctx := context.Background()
+	_ = client.conn.Close(ctx) // simulate a dropped connection
+	res, err := client.Query(ctx, "SELECT 1")
+	if err != nil || len(res.Rows) != 1 {
+		t.Fatalf("no reconnection: %v", err)
+	}
+	// killed by the server while idle: the statement fails, the next one works
+	killer := liveClient(t)
+	pid, err := client.Query(ctx, "SELECT pg_backend_pid()")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := killer.Query(ctx, "SELECT pg_terminate_backend("+pid.Rows[0][0]+")"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, err := client.Query(ctx, "SELECT 1"); !errors.Is(err, ErrConnLost) {
+		t.Fatalf("expected ErrConnLost, got %v", err)
+	}
+	if _, err := client.Query(ctx, "SELECT 1"); err != nil {
+		t.Fatalf("no reconnection after a kill: %v", err)
+	}
+}
+
+// read_only connections refuse writes.
+func TestLiveReadOnly(t *testing.T) {
+	if os.Getenv("PGAK_LIVE") != "1" {
+		t.Skip("PGAK_LIVE != 1")
+	}
+	c := config.Connection{Name: "ro", Host: "localhost", Port: 5432, User: os.Getenv("USER"), ReadOnly: true}
+	client, err := Connect(context.Background(), c, "postgres")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close(context.Background())
+	if _, err := client.Query(context.Background(), "CREATE TABLE pgak_ro_probe (id int)"); err == nil {
+		t.Fatal("write accepted on a read-only connection")
+	}
+}
+
+// LoadSchema on a throwaway schema: tables and views, columns with type,
+// NOT NULL and primary key, and foreign keys in constraint order (a
+// composite one included), seen from both sides.
+func TestLiveLoadSchema(t *testing.T) {
+	client := liveClient(t)
+	ctx := context.Background()
+	schema := fmt.Sprintf("pgak_schema_test_%d", os.Getpid())
+	other := schema + "_b" // references the test schema from outside
+	q, qo := QuoteIdent(schema), QuoteIdent(other)
+	t.Cleanup(func() {
+		_, _ = client.Query(context.Background(), "DROP SCHEMA IF EXISTS "+qo+", "+q+" CASCADE")
+	})
+	for _, s := range []string{q, qo} {
+		if _, err := client.Query(ctx, "CREATE SCHEMA "+s); err != nil {
+			t.Fatalf("create schema: %v", err)
+		}
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE ` + q + `.users (id int PRIMARY KEY, name varchar(20) NOT NULL, note text)`,
+		`CREATE TABLE ` + q + `.shops (org int, code text, PRIMARY KEY (org, code))`,
+		`CREATE TABLE ` + q + `.orders (id serial PRIMARY KEY, user_id int REFERENCES ` + q + `.users (id),
+			shop_code text, shop_org int, FOREIGN KEY (shop_org, shop_code) REFERENCES ` + q + `.shops (org, code))`,
+		`CREATE VIEW ` + q + `.big_orders AS SELECT id FROM ` + q + `.orders`,
+		`CREATE TABLE ` + qo + `.fk_out (uid int REFERENCES ` + q + `.users (id))`,
+	} {
+		if _, err := client.Query(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	info, err := client.LoadSchema(ctx, schema)
+	if err != nil {
+		t.Fatalf("LoadSchema: %v", err)
+	}
+	tables, err := client.ListTables(ctx, schema)
+	if err != nil {
+		t.Fatalf("ListTables: %v", err)
+	}
+	if !reflect.DeepEqual(info.Tables, tables) || !reflect.DeepEqual(tables, []string{"big_orders", "orders", "shops", "users"}) {
+		t.Fatalf("tables: %v, ListTables: %v", info.Tables, tables)
+	}
+	wantUsers := []Column{
+		{Name: "id", Type: "integer", NotNull: true, PK: true},
+		{Name: "name", Type: "character varying(20)", NotNull: true},
+		{Name: "note", Type: "text"},
+	}
+	if !reflect.DeepEqual(info.Cols["users"], wantUsers) {
+		t.Errorf("users columns: %+v", info.Cols["users"])
+	}
+	if cols := info.Cols["big_orders"]; len(cols) != 1 || cols[0].Name != "id" || cols[0].PK {
+		t.Errorf("view columns: %+v", cols)
+	}
+	want := []ForeignKey{
+		{Schema: schema, Table: "orders", Columns: []string{"shop_org", "shop_code"},
+			RefSchema: schema, RefTable: "shops", RefColumns: []string{"org", "code"}},
+		{Schema: schema, Table: "orders", Columns: []string{"user_id"},
+			RefSchema: schema, RefTable: "users", RefColumns: []string{"id"}},
+		{Schema: other, Table: "fk_out", Columns: []string{"uid"},
+			RefSchema: schema, RefTable: "users", RefColumns: []string{"id"}},
+	}
+	got := append([]ForeignKey(nil), info.FKs...)
+	sort.Slice(got, func(i, j int) bool {
+		if got[i].Schema != got[j].Schema {
+			return got[i].Schema == schema // the test schema first
+		}
+		return got[i].RefTable < got[j].RefTable
+	})
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("FKs:\n got: %+v\nwant: %+v", got, want)
 	}
 }

@@ -1,10 +1,12 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/Weldd2/pgak/internal/db"
 	"github.com/Weldd2/pgak/internal/i18n"
 	"github.com/Weldd2/pgak/internal/ui/editor"
 )
@@ -31,6 +33,9 @@ var (
 	modeStyleNormal = lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("68")).Foreground(lipgloss.Color("231")).Padding(0, 1)
 	modeStyleInsert = lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("71")).Foreground(lipgloss.Color("231")).Padding(0, 1)
 	modeStyleVisual = lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("176")).Foreground(lipgloss.Color("231")).Padding(0, 1)
+	txStyle         = lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("208")).Foreground(lipgloss.Color("235")).Padding(0, 1)
+	txFailedStyle   = lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("160")).Foreground(lipgloss.Color("231")).Padding(0, 1)
+	roStyle         = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("235")).Background(lipgloss.Color("250")).Padding(0, 1)
 	modeStyleWindow = lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("221")).Foreground(lipgloss.Color("235")).Padding(0, 1)
 )
 
@@ -109,11 +114,31 @@ func orDash(s string) string {
 	return s
 }
 
+// connColors are the values accepted by the "color" field of a connection.
+var connColors = map[string]lipgloss.Color{
+	"red":    lipgloss.Color("160"),
+	"orange": lipgloss.Color("208"),
+	"yellow": lipgloss.Color("220"),
+	"green":  lipgloss.Color("71"),
+	"blue":   lipgloss.Color("68"),
+	"purple": lipgloss.Color("134"),
+}
+
+// connColorNames lists connColors for messages, in a stable order.
+const connColorNames = "red, orange, yellow, green, blue, purple"
+
 func (a *App) headerView(totalH int) string {
 	w := maxInt(10, a.width-4)
 	active := a.zone == ZoneHeader // no focus step: selected = active
 
 	border, _ := a.borderStyleFor(ZoneHeader)
+	conn, _ := a.cfg.Get(a.connName)
+	tint, tinted := connColors[strings.ToLower(conn.Color)]
+	if tinted && a.client != nil {
+		// the environment color wins over the selection colors: it must stay
+		// visible whatever the focused window
+		border = border.BorderForeground(tint)
+	}
 
 	labels := []string{i18n.T("header.connection"), i18n.T("header.database"), i18n.T("header.schema")}
 	values := []string{orDash(a.connName), orDash(a.database), orDash(a.schema)}
@@ -124,7 +149,14 @@ func (a *App) headerView(totalH int) string {
 			segs[i] = headerSelStyle.Render(labels[i] + ": " + values[i])
 			continue
 		}
-		segs[i] = dimText.Render(labels[i]+": ") + accText.Render(values[i])
+		val := accText.Render(values[i])
+		if i == 0 && tinted && a.client != nil {
+			val = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(tint).Render(" " + values[i] + " ")
+		}
+		segs[i] = dimText.Render(labels[i]+": ") + val
+	}
+	if a.client != nil && conn.ReadOnly {
+		segs[0] += " " + roStyle.Render(i18n.T("header.readonly"))
 	}
 	line := truncLine(strings.Join(segs, dimText.Render("  │  ")), w)
 	return border.Width(w + 2).Render(" " + line)
@@ -201,6 +233,44 @@ func (a *App) View() string {
 		return lipgloss.Place(a.width, a.height, lipgloss.Center, lipgloss.Center, box)
 	}
 
+	// destructive statement confirmation
+	if a.confirmSQL != "" {
+		lines := []string{
+			lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("203")).
+				Render(fmt.Sprintf(i18n.T("confirm.danger.title"), a.connName)),
+			"",
+		}
+		for _, w := range a.confirmWhy {
+			lines = append(lines, truncLine(w, maxInt(20, a.width-12)))
+		}
+		lines = append(lines, "", dimText.Render(i18n.T("confirm.danger.hint")))
+		box := lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(lipgloss.Color("203")).
+			Padding(0, 2).
+			Render(strings.Join(lines, "\n"))
+		return lipgloss.Place(a.width, a.height, lipgloss.Center, lipgloss.Center, box)
+	}
+
+	// row delete confirmation (dd)
+	if a.confirmDel != nil {
+		d := a.confirmDel
+		content := lipgloss.JoinVertical(lipgloss.Left,
+			lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("203")).
+				Render(fmt.Sprintf(i18n.T("confirm.delete.title"), d.target.Table, a.connName)),
+			"",
+			truncLine(d.where(), maxInt(20, a.width-12)),
+			"",
+			dimText.Render(i18n.T("confirm.danger.hint")),
+		)
+		box := lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(lipgloss.Color("203")).
+			Padding(0, 2).
+			Render(content)
+		return lipgloss.Place(a.width, a.height, lipgloss.Center, lipgloss.Center, box)
+	}
+
 	// help overlay (?)
 	if a.showHelp != helpNone {
 		content := resultsHelp()
@@ -230,6 +300,17 @@ func (a *App) View() string {
 			Width(a.modalWidth() + 2).
 			Render(inner)
 		return lipgloss.Place(a.width, a.height, lipgloss.Center, lipgloss.Center, box)
+	}
+
+	// navigator (space): the status bar stays visible below it, for the
+	// connection progress and errors
+	if a.nav != nil {
+		box := lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(colAccent).
+			Padding(0, 1).
+			Render(a.navView())
+		return lipgloss.Place(a.width, a.height-1, lipgloss.Center, lipgloss.Center, box) + "\n" + a.statusBar()
 	}
 	return main
 }
@@ -276,9 +357,21 @@ func resultsHelp() string {
 		i18n.T("results.help.row.edit"),
 		i18n.T("results.help.row.commit"),
 		i18n.T("results.help.row.pk"),
+		i18n.T("results.help.row.delete"),
+		"",
+		section.Render(i18n.T("results.help.view")),
+		i18n.T("results.help.view.sort"),
+		i18n.T("results.help.view.detail"),
+		i18n.T("results.help.view.export"),
+		"",
+		section.Render(i18n.T("results.help.fk")),
+		i18n.T("results.help.fk.def"),
+		i18n.T("results.help.fk.ref"),
+		i18n.T("results.help.fk.require"),
 		"",
 		section.Render(i18n.T("results.help.misc")),
 		i18n.T("results.help.misc.esc"),
+		i18n.T("results.help.misc.navigator"),
 		"",
 		dimText.Render(i18n.T("results.help.close")),
 	}
@@ -301,6 +394,7 @@ func windowHelp() string {
 		section.Render(i18n.T("window.help.global")),
 		i18n.T("window.help.global.exec"),
 		i18n.T("window.help.global.history"),
+		i18n.T("window.help.global.navigator"),
 		i18n.T("window.help.global.actions"),
 		i18n.T("window.help.global.config"),
 		i18n.T("window.help.global.quit"),
@@ -311,12 +405,13 @@ func windowHelp() string {
 }
 
 func (a *App) statusBar() string {
-	inModal := a.form != nil || a.modal != nil
+	inModal := a.form != nil || a.modal != nil || a.nav != nil
 	var mode string
 	var modeStyle lipgloss.Style
 	switch {
 	case a.form != nil && a.form.InsertMode(),
-		a.modal != nil && a.modal.InsertMode():
+		a.form == nil && a.modal != nil && a.modal.InsertMode(),
+		a.form == nil && a.modal == nil && a.nav != nil && a.nav.filtering:
 		mode = i18n.T("mode.insert")
 		modeStyle = modeStyleInsert
 	case inModal:
@@ -343,6 +438,13 @@ func (a *App) statusBar() string {
 		modeStyle = modeStyleNormal
 	}
 	left := modeStyle.Render(mode)
+	// open transaction: nothing is committed until COMMIT / ROLLBACK
+	switch a.txStatus {
+	case db.TxActive:
+		left += txStyle.Render(i18n.T("statusbar.tx"))
+	case db.TxFailed:
+		left += txFailedStyle.Render(i18n.T("statusbar.tx.failed"))
+	}
 
 	pending := ""
 	if a.focused && !inModal {
@@ -375,6 +477,8 @@ func (a *App) statusBar() string {
 		hints = i18n.T("statusbar.hints.window")
 	case a.zone == ZoneResults && a.res.Editing():
 		hints = i18n.T("statusbar.hints.celledit")
+	case a.zone == ZoneResults && a.res.Detail():
+		hints = i18n.T("statusbar.hints.detail")
 	case a.zone == ZoneResults && a.res.HasDraft():
 		hints = i18n.T("statusbar.hints.draft")
 	case a.zone == ZoneResults:
@@ -386,5 +490,6 @@ func (a *App) statusBar() string {
 		hints = ""
 		space = maxInt(1, a.width-lipgloss.Width(left)-lipgloss.Width(msg)-2)
 	}
-	return left + " " + st.Render(msg) + strings.Repeat(" ", space) + dimText.Render(hints)
+	// a long message (e.g. a connection error) is cut rather than wrapped
+	return truncLine(left+" "+st.Render(msg)+strings.Repeat(" ", space)+dimText.Render(hints), a.width)
 }

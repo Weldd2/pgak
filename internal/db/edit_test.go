@@ -83,3 +83,16 @@ func TestUpdateCellSQL(t *testing.T) {
 		t.Fatalf("args: %v", args)
 	}
 }
+
+func TestDeleteRowSQL(t *testing.T) {
+	target := EditTarget{Schema: "public", Table: "order items", Column: "qty",
+		Key: []KeyCol{{Name: "order_id", Col: 0}, {Name: "line", Col: 1}}}
+	sql, args := deleteRowSQL(target, []string{"7", NullLiteral})
+	want := `DELETE FROM "public"."order items" WHERE "order_id" = $1 AND "line" IS NULL`
+	if sql != want {
+		t.Fatalf("got  %s\nwant %s", sql, want)
+	}
+	if len(args) != 1 || args[0] != "7" {
+		t.Fatalf("args=%v", args)
+	}
+}

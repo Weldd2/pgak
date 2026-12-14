@@ -168,11 +168,16 @@ func (c *Client) UpdateCell(ctx context.Context, t EditTarget, keyVals []string,
 		return "", fmt.Errorf("expected %d key values, got %d", len(t.Key), len(keyVals))
 	}
 	sql, args := updateCellSQL(t, keyVals, value)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	if err := c.ensure(ctx); err != nil {
+		return "", err
+	}
 	rows, err := c.conn.Query(ctx, sql, append([]any{textFormat}, args...)...)
 	if err != nil {
-		return "", err
+		return "", c.lost(err)
 	}
 	defer rows.Close()
 	if !rows.Next() {
@@ -199,7 +204,15 @@ func updateCellSQL(t EditTarget, keyVals []string, value string) (string, []any)
 	} else {
 		args = append(args, value)
 	}
-	for i, k := range t.Key {
+	args = whereKey(&sb, t.Key, keyVals, args)
+	sb.WriteString(" RETURNING " + QuoteIdent(t.Column))
+	return sb.String(), args
+}
+
+// whereKey appends the WHERE clause matching one row by its primary key and
+// returns args extended with the key values.
+func whereKey(sb *strings.Builder, key []KeyCol, keyVals []string, args []any) []any {
+	for i, k := range key {
 		if i == 0 {
 			sb.WriteString(" WHERE ")
 		} else {
@@ -210,8 +223,55 @@ func updateCellSQL(t EditTarget, keyVals []string, value string) (string, []any)
 			continue
 		}
 		args = append(args, keyVals[i])
-		fmt.Fprintf(&sb, "%s = $%d", QuoteIdent(k.Name), len(args))
+		fmt.Fprintf(sb, "%s = $%d", QuoteIdent(k.Name), len(args))
 	}
-	sb.WriteString(" RETURNING " + QuoteIdent(t.Column))
+	return args
+}
+
+// DeleteRow deletes the row identified by the primary key values keyVals
+// (in the order of t.Key) and returns the number of rows deleted.
+func (c *Client) DeleteRow(ctx context.Context, t EditTarget, keyVals []string) (int64, error) {
+	if len(keyVals) != len(t.Key) || len(t.Key) == 0 {
+		return 0, fmt.Errorf("expected %d key values, got %d", len(t.Key), len(keyVals))
+	}
+	sql, args := deleteRowSQL(t, keyVals)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := c.ensure(ctx); err != nil {
+		return 0, err
+	}
+	tag, err := c.conn.Exec(ctx, sql, args...)
+	if err != nil {
+		return 0, c.lost(err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// deleteRowSQL builds the parameterised DELETE statement.
+func deleteRowSQL(t EditTarget, keyVals []string) (string, []any) {
+	var sb strings.Builder
+	sb.WriteString("DELETE FROM " + QuoteIdent(t.Schema) + "." + QuoteIdent(t.Table))
+	args := whereKey(&sb, t.Key, keyVals, nil)
 	return sb.String(), args
+}
+
+// NewTable builds an ordinary table: cols are its column names in attnum
+// order (1-based), pk the attnums of its primary key.
+func NewTable(schema, name string, cols []string, pk ...uint16) Table {
+	t := Table{Schema: schema, Name: name, Kind: 'r', cols: map[uint16]string{}, generated: map[uint16]bool{}}
+	for i, c := range cols {
+		t.cols[uint16(i+1)] = c
+	}
+	for _, n := range pk {
+		t.PK = append(t.PK, TableCol{AttNum: n, Name: t.cols[n]})
+	}
+	return t
+}
+
+// Column returns the name of the column numbered attnum.
+func (t Table) Column(attnum uint16) (string, bool) {
+	name, ok := t.cols[attnum]
+	return name, ok
 }

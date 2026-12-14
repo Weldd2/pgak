@@ -43,6 +43,8 @@ func press(a *App, keys ...string) {
 			msg = tea.KeyMsg{Type: tea.KeyCtrlP}
 		case "ctrl+e":
 			msg = tea.KeyMsg{Type: tea.KeyCtrlE}
+		case "space": // what the terminal sends for the space bar
+			msg = tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}
 		default:
 			msg = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
 		}
@@ -58,20 +60,20 @@ func TestViewRendersAllZones(t *testing.T) {
 	}
 }
 
-func TestInitOpensConnModal(t *testing.T) {
+func TestInitOpensNavigator(t *testing.T) {
 	a := newTestApp()
 	a.Init()
-	if a.modal == nil || a.modalPurp != purpConn {
-		t.Fatal("expected connection modal at init")
+	if a.nav == nil || a.nav.level != lvlConn {
+		t.Fatal("expected the navigator on the connections at init")
 	}
 	v := a.View()
-	if !strings.Contains(v, "Connexions") {
-		t.Fatal("modal not rendered")
+	if !strings.Contains(v, "Connexions") || !strings.Contains(v, "localhost:5432") {
+		t.Fatalf("navigator not rendered:\n%s", v)
 	}
-	// the picker opens in normal mode: esc closes it
+	// it opens in normal mode: esc closes it
 	press(a, "esc")
-	if a.modal != nil {
-		t.Fatal("modal should be closed after esc")
+	if a.nav != nil {
+		t.Fatal("navigator should be closed after esc")
 	}
 }
 
@@ -126,12 +128,12 @@ func TestHeaderNeedsNoFocus(t *testing.T) {
 	}
 	a.View()
 	press(a, "0", "enter")
-	if a.modal == nil || a.modalPurp != purpConn {
-		t.Fatal("enter should open the connection picker without focusing first")
+	if a.nav == nil || a.nav.level != lvlConn {
+		t.Fatal("enter should open the navigator on the connections without focusing first")
 	}
 	press(a, "esc", "esc")
-	if a.modal != nil || a.zone != ZoneHeader || a.focused {
-		t.Fatalf("after modal: modal=%v zone=%d focused=%v", a.modal != nil, a.zone, a.focused)
+	if a.nav != nil || a.zone != ZoneHeader || a.focused {
+		t.Fatalf("after the navigator: nav=%v zone=%d focused=%v", a.nav != nil, a.zone, a.focused)
 	}
 	press(a, "j")
 	if a.zone != ZoneEditor || a.focused {
@@ -402,8 +404,8 @@ func TestInitialConnectionUnknown(t *testing.T) {
 	if !a.statusErr || !strings.Contains(a.status, "nope") {
 		t.Fatalf("expected error status, got %q", a.status)
 	}
-	if a.modal == nil || a.modalPurp != purpConn {
-		t.Fatal("should fall back to the connection picker")
+	if a.nav == nil || a.nav.level != lvlConn {
+		t.Fatal("should fall back to the navigator on the connections")
 	}
 }
 
@@ -414,8 +416,8 @@ func TestInitialConnectionKnown(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("expected a connect cmd for a known connection")
 	}
-	if a.modal != nil {
-		t.Fatal("picker should not open when --connexion is used")
+	if a.nav != nil {
+		t.Fatal("navigator should not open when --connection is used")
 	}
 	if !a.busy {
 		t.Fatal("app should be busy while connecting")
@@ -438,8 +440,8 @@ func TestRestoreSession(t *testing.T) {
 	if a.initialDB != "appdb" {
 		t.Fatalf("database not restored: %q", a.initialDB)
 	}
-	if a.modal != nil {
-		t.Fatal("picker should not open when a session is restored")
+	if a.nav != nil {
+		t.Fatal("navigator should not open when a session is restored")
 	}
 }
 
@@ -452,8 +454,8 @@ func TestRestoreSessionUnknownConnection(t *testing.T) {
 	if cmd := a.Init(); cmd != nil {
 		t.Fatal("no connect cmd expected")
 	}
-	if a.modal == nil || a.modalPurp != purpConn {
-		t.Fatal("should fall back to the connection picker")
+	if a.nav == nil || a.nav.level != lvlConn {
+		t.Fatal("should fall back to the navigator on the connections")
 	}
 	if a.ed.Value() != "select 2" {
 		t.Fatal("query should still be restored")
@@ -465,7 +467,7 @@ func TestConnexionFlagBeatsSession(t *testing.T) {
 	a.SetInitialConnection("local")
 	a.RestoreSession(&config.Session{Connection: "autre", Database: "x"})
 	if a.initialConn != "local" || a.initialDB != "" {
-		t.Fatalf("--connexion must win: conn=%q db=%q", a.initialConn, a.initialDB)
+		t.Fatalf("--connection must win: conn=%q db=%q", a.initialConn, a.initialDB)
 	}
 }
 
@@ -1175,16 +1177,19 @@ func TestConnFormTestCanceled(t *testing.T) {
 	}
 }
 
-// A saved connection that fails to open brings the picker back on it.
-func TestConnectFailureReopensPicker(t *testing.T) {
+// A saved connection that fails to open brings the navigator back on it.
+func TestConnectFailureOpensNavigator(t *testing.T) {
 	a := newTestApp()
 	a.cfg.Connections = append(a.cfg.Connections, config.Connection{Name: "down", Host: "h", User: "u"})
 	a.Update(connectedMsg{connName: "down", err: errors.New("timeout")})
-	if !a.statusErr || a.modal == nil || a.modalPurp != purpConn {
-		t.Fatal("expected the error and the connection picker")
+	if !a.statusErr || a.nav == nil || a.nav.level != lvlConn {
+		t.Fatal("expected the error and the navigator on the connections")
 	}
-	if it, ok := a.modal.current(); !ok || it.Value != "down" {
-		t.Fatalf("the cursor should be on the failing connection, got %+v", it)
+	if name, ok := a.navHighlighted(); !ok || name != "down" {
+		t.Fatalf("the cursor should be on the failing connection, got %q", name)
+	}
+	if !strings.Contains(a.View(), "timeout") {
+		t.Fatal("the error should stay visible in the status bar")
 	}
 }
 
@@ -1193,10 +1198,10 @@ func TestConnectionsSortedByLastOpened(t *testing.T) {
 	a.cfg.Connections = []config.Connection{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}}
 	a.RestoreSession(&config.Session{Recent: []string{"c", "zombie", "b"}})
 	a.touchRecent("d")
-	a.openConnModal()
+	a.openNavigator(lvlConn, "")
 	var got []string
-	for _, it := range a.modal.items {
-		got = append(got, it.Label)
+	for _, e := range a.navVisible() {
+		got = append(got, e.name)
 	}
 	if strings.Join(got, " ") != "d c b a" {
 		t.Fatalf("order = %v, want last opened first then config order", got)

@@ -5,38 +5,29 @@ import (
 	"unicode"
 )
 
-// SplitStatements splits a SQL script into individual statements on
-// top-level semicolons. Semicolons inside single/double quotes,
-// dollar-quoted strings ($$ … $$, $tag$ … $tag$), line comments (--) and
-// (nested) block comments (/* … */) are ignored. Chunks made only of
-// whitespace and comments are dropped. Each statement is trimmed and
-// returned without its trailing semicolon.
-func SplitStatements(sql string) []string {
-	rs := []rune(sql)
+type tokKind int
+
+const (
+	tokCode    tokKind = iota // anything else (one rune at a time)
+	tokQuoted                 // 'literal', "identifier" or $tag$ body $tag$
+	tokComment                // -- line or /* block */ comment
+	tokSemi                   // top-level semicolon
+)
+
+// scan cuts a SQL script into runs [start, end) of rs: quoted text (single /
+// double quotes with doubled-quote escapes, dollar-quoted strings), line
+// comments, (nested) block comments, top-level semicolons and plain code.
+// Unterminated quotes and comments swallow the rest of the script.
+func scan(rs []rune, emit func(kind tokKind, start, end int)) {
 	n := len(rs)
-	var out []string
-	var cur strings.Builder
-	hasCode := false
-
-	flush := func() {
-		if hasCode {
-			if s := strings.TrimSpace(cur.String()); s != "" {
-				out = append(out, s)
-			}
-		}
-		cur.Reset()
-		hasCode = false
-	}
-
 	for i := 0; i < n; i++ {
 		c := rs[i]
 		switch {
 		case c == '\'' || c == '"':
-			// quoted literal/identifier; a doubled quote is an escaped quote
 			j := i + 1
 			for j < n {
 				if rs[j] == c {
-					if j+1 < n && rs[j+1] == c {
+					if j+1 < n && rs[j+1] == c { // doubled quote: escaped
 						j += 2
 						continue
 					}
@@ -45,10 +36,9 @@ func SplitStatements(sql string) []string {
 				j++
 			}
 			if j >= n {
-				j = n - 1 // unterminated: swallow the rest
+				j = n - 1
 			}
-			cur.WriteString(string(rs[i : j+1]))
-			hasCode = true
+			emit(tokQuoted, i, j+1)
 			i = j
 
 		case c == '-' && i+1 < n && rs[i+1] == '-':
@@ -56,7 +46,7 @@ func SplitStatements(sql string) []string {
 			for j < n && rs[j] != '\n' {
 				j++
 			}
-			cur.WriteString(string(rs[i:j]))
+			emit(tokComment, i, j)
 			i = j - 1
 
 		case c == '/' && i+1 < n && rs[i+1] == '*':
@@ -81,39 +71,161 @@ func SplitStatements(sql string) []string {
 			if j > n {
 				j = n
 			}
-			cur.WriteString(string(rs[i:j]))
+			emit(tokComment, i, j)
 			i = j - 1
 
 		case c == '$':
 			tag, ok := dollarTag(rs, i)
 			if !ok {
-				cur.WriteRune(c)
-				hasCode = true
+				emit(tokCode, i, i+1)
 				continue
 			}
 			end := indexRunes(rs, i+len(tag), tag)
 			if end < 0 {
-				cur.WriteString(string(rs[i:]))
-				hasCode = true
+				emit(tokQuoted, i, n)
 				i = n
 				continue
 			}
-			cur.WriteString(string(rs[i : end+len(tag)]))
-			hasCode = true
+			emit(tokQuoted, i, end+len(tag))
 			i = end + len(tag) - 1
 
 		case c == ';':
-			flush()
+			emit(tokSemi, i, i+1)
 
 		default:
-			cur.WriteRune(c)
-			if !unicode.IsSpace(c) {
+			emit(tokCode, i, i+1)
+		}
+	}
+}
+
+// Span is a statement of a script: Text is trimmed, without its trailing
+// semicolon; [Start, End) are the rune offsets of the chunk it was cut from
+// (End is the offset of its semicolon, or the end of the script).
+type Span struct {
+	Start, End int
+	Text       string
+}
+
+// StatementSpans splits a SQL script into individual statements on
+// top-level semicolons. Semicolons inside single/double quotes,
+// dollar-quoted strings ($$ … $$, $tag$ … $tag$), line comments (--) and
+// (nested) block comments (/* … */) are ignored. Chunks made only of
+// whitespace and comments are dropped.
+func StatementSpans(sql string) []Span {
+	rs := []rune(sql)
+	var out []Span
+	start, hasCode := 0, false
+	flush := func(end int) {
+		if hasCode {
+			if s := strings.TrimSpace(string(rs[start:end])); s != "" {
+				out = append(out, Span{Start: start, End: end, Text: s})
+			}
+		}
+		start, hasCode = end+1, false
+	}
+	scan(rs, func(kind tokKind, a, b int) {
+		switch kind {
+		case tokSemi:
+			flush(a)
+		case tokQuoted:
+			hasCode = true
+		case tokCode:
+			if !unicode.IsSpace(rs[a]) {
 				hasCode = true
 			}
 		}
+	})
+	if start <= len(rs) {
+		flush(len(rs))
 	}
-	flush()
 	return out
+}
+
+// SplitStatements returns the statements of a script (see StatementSpans).
+func SplitStatements(sql string) []string {
+	var out []string
+	for _, sp := range StatementSpans(sql) {
+		out = append(out, sp.Text)
+	}
+	return out
+}
+
+// StatementAt returns the statement under the rune offset off: the one whose
+// chunk (semicolon included) holds it, else the next one, else the last one.
+// It returns "" when the script has no statement.
+func StatementAt(sql string, off int) string {
+	spans := StatementSpans(sql)
+	for _, sp := range spans {
+		if off <= sp.End {
+			return sp.Text
+		}
+	}
+	if len(spans) > 0 {
+		return spans[len(spans)-1].Text
+	}
+	return ""
+}
+
+// keywords returns the upper-cased words of a statement found outside
+// quotes and comments.
+func keywords(sql string) []string {
+	rs := []rune(sql)
+	var sb strings.Builder
+	scan(rs, func(kind tokKind, a, b int) {
+		if kind == tokCode && (unicode.IsLetter(rs[a]) || unicode.IsDigit(rs[a]) || rs[a] == '_') {
+			sb.WriteRune(unicode.ToUpper(rs[a]))
+		} else {
+			sb.WriteByte(' ')
+		}
+	})
+	return strings.Fields(sb.String())
+}
+
+// Danger tells why a statement is destructive ("" when it is not): DROP,
+// TRUNCATE, ALTER … DROP, or a DELETE / UPDATE without a WHERE clause. It is
+// a keyword heuristic meant to catch slips, not a SQL parser.
+func Danger(stmt string) string {
+	words := keywords(stmt)
+	if len(words) == 0 {
+		return ""
+	}
+	has := func(w string) bool {
+		for _, x := range words {
+			if x == w {
+				return true
+			}
+		}
+		return false
+	}
+	first := words[0]
+	switch first {
+	case "DROP", "TRUNCATE":
+		return first
+	case "ALTER":
+		if has("DROP") {
+			return "ALTER … DROP"
+		}
+		return ""
+	case "DELETE", "UPDATE":
+		if !has("WHERE") {
+			return first + " … (no WHERE)"
+		}
+		return ""
+	case "WITH": // data-modifying CTE or main statement
+		for i, w := range words {
+			if w != "DELETE" && w != "UPDATE" {
+				continue
+			}
+			// SELECT … FOR UPDATE, ON CONFLICT DO UPDATE are not bulk writes
+			if w == "UPDATE" && i > 0 && (words[i-1] == "FOR" || words[i-1] == "DO" || words[i-1] == "KEY") {
+				continue
+			}
+			if !has("WHERE") {
+				return w + " … (no WHERE)"
+			}
+		}
+	}
+	return ""
 }
 
 // dollarTag returns the dollar-quote tag ($$ or $tag$) starting at rs[i].
@@ -152,4 +264,37 @@ func indexRunes(rs []rune, from int, sub []rune) int {
 		}
 	}
 	return -1
+}
+
+// ReadsOnly reports whether a statement only reads: SELECT, VALUES, TABLE,
+// or a WITH query without a data-modifying part. Same keyword heuristic as
+// Danger (a function called by a SELECT can still write).
+func ReadsOnly(stmt string) bool {
+	words := keywords(stmt)
+	if len(words) == 0 {
+		return false
+	}
+	switch words[0] {
+	case "SELECT", "VALUES", "TABLE":
+		for _, w := range words {
+			if w == "INTO" { // SELECT … INTO creates a table
+				return false
+			}
+		}
+		return true
+	case "WITH":
+		for _, w := range words {
+			switch w {
+			case "INSERT", "DELETE", "MERGE", "INTO":
+				return false
+			}
+		}
+		for i, w := range words {
+			if w == "UPDATE" && (i == 0 || words[i-1] != "FOR") {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }

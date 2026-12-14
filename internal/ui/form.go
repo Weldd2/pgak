@@ -86,8 +86,33 @@ func NewConnForm(old *config.Connection) *ConnForm {
 			desc: i18n.T("form.desc.database")},
 		{label: i18n.T("form.field.sslmode"), value: defaultStr(c.SSLMode, "prefer"), placeholder: i18n.T("form.placeholder.sslmode"),
 			desc: i18n.T("form.desc.sslmode")},
+		{label: i18n.T("form.field.color"), value: c.Color, placeholder: i18n.T("form.placeholder.color"),
+			desc: i18n.T("form.desc.color")},
+		{label: i18n.T("form.field.readonly"), value: yesNo(c.ReadOnly), placeholder: i18n.T("form.placeholder.yesno"),
+			desc: i18n.T("form.desc.readonly")},
+		{label: i18n.T("form.field.confirm"), value: yesNo(c.Confirm), placeholder: i18n.T("form.placeholder.yesno"),
+			desc: i18n.T("form.desc.confirm")},
 	}
 	return f
+}
+
+// yesNo renders a boolean field ("" = no, so the placeholder shows).
+func yesNo(b bool) string {
+	if b {
+		return i18n.T("form.yes")
+	}
+	return ""
+}
+
+// parseYesNo reads a boolean field: empty means no.
+func parseYesNo(s string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "no", "non", "n", "false", "0":
+		return false, true
+	case "yes", "oui", "y", "o", "true", "1":
+		return true, true
+	}
+	return false, false
 }
 
 func defaultPort(p int) int {
@@ -121,6 +146,16 @@ func (f *ConnForm) connection() (config.Connection, string) {
 		PasswordEnv: f.old.PasswordEnv, // legacy fallback, only editable in the JSON
 		Database:    strings.TrimSpace(f.fields[5].value),
 		SSLMode:     strings.TrimSpace(f.fields[6].value),
+		Color:       strings.ToLower(strings.TrimSpace(f.fields[7].value)),
+	}
+	if _, ok := connColors[c.Color]; c.Color != "" && !ok {
+		return c, fmt.Sprintf(i18n.T("form.error.color"), connColorNames)
+	}
+	var ok1, ok2 bool
+	c.ReadOnly, ok1 = parseYesNo(f.fields[8].value)
+	c.Confirm, ok2 = parseYesNo(f.fields[9].value)
+	if !ok1 || !ok2 {
+		return c, i18n.T("form.error.yesno")
 	}
 	if c.Name == "" {
 		return c, i18n.T("form.error.namerequired")

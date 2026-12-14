@@ -90,8 +90,8 @@ func navLoadCmd(n *Navigator, client *db.Client, schema string) tea.Cmd {
 	}
 }
 
-// navEntry is a line of a level: the name and its marker (★ pinned table,
-// ● the current connection / database / schema).
+// navEntry is a line of a level: the name and its marker (★ pinned table or
+// schema, ● the current connection / database / schema).
 type navEntry struct {
 	name string
 	mark string
@@ -157,7 +157,28 @@ func (a *App) navGoto(level navLevel, sel string) {
 	n := a.nav
 	n.level, n.filter, n.filtering = level, "", false
 	n.cursor, n.scroll = 0, 0
+	if level == lvlSchema && sel == a.schema {
+		sel = a.schemaLanding()
+	}
 	a.navSelect(sel)
+}
+
+// schemaLanding is the schema the cursor lands on when arriving on the
+// schema level: the current one, except that while the app still sits on
+// the default "public" and it is not pinned, the first pinned schema is
+// preferred — pinned schemas are where the user wants to go next.
+func (a *App) schemaLanding() string {
+	key := a.schemaPinKey()
+	if a.schema != "public" || a.usage.Pinned(key, a.schema) {
+		return a.schema
+	}
+	for _, e := range a.rankedSchemas() { // pinned first
+		if a.usage.Pinned(key, e.name) {
+			return e.name
+		}
+		break
+	}
+	return a.schema
 }
 
 // navSelect puts the cursor on the named entry of the current level, if it
@@ -216,6 +237,47 @@ func (a *App) rankedTables(info *db.SchemaInfo) []navEntry {
 	return out
 }
 
+// schemaPinKey is the usage store key holding the pinned schemas of the
+// current database: the table keys are "database/schema" with a schema, so
+// "database/" cannot collide with them. Like table pins, it is shared by
+// every connection to a database of that name.
+func (a *App) schemaPinKey() string { return usage.Key(a.database, "") }
+
+// rankedSchemas lists the schemas of the current database, pinned first.
+// The marker column shows ● on the current schema and ★ on pinned ones; it
+// is two cells wide as soon as a schema is pinned, so names stay aligned.
+func (a *App) rankedSchemas() []navEntry {
+	key := a.schemaPinKey()
+	ranked := a.usage.Rank(key, a.schemas)
+	if len(ranked) != len(a.schemas) { // no store
+		ranked = a.schemas
+	}
+	anyPinned := false
+	for _, s := range ranked {
+		anyPinned = anyPinned || a.usage.Pinned(key, s)
+	}
+	out := make([]navEntry, len(ranked))
+	for i, s := range ranked {
+		cur, pin := "", ""
+		if s == a.schema {
+			cur = "●"
+		}
+		if a.usage.Pinned(key, s) {
+			pin = "★"
+		}
+		if anyPinned {
+			if cur == "" {
+				cur = " "
+			}
+			if pin == "" {
+				pin = " "
+			}
+		}
+		out[i] = navEntry{name: s, mark: cur + pin}
+	}
+	return out
+}
+
 // navEntries lists a level, unfiltered.
 func (a *App) navEntries(level navLevel) []navEntry {
 	cur := a.navCurrent(level)
@@ -240,7 +302,7 @@ func (a *App) navEntries(level navLevel) []navEntry {
 	case lvlDB:
 		return plain(a.databases)
 	case lvlSchema:
-		return plain(a.schemas)
+		return a.rankedSchemas()
 	}
 	if info := a.navInfo(a.schema); info != nil {
 		return a.rankedTables(info)
@@ -404,6 +466,8 @@ func (a *App) navKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a.navTableKey(key)
 		case lvlConn:
 			return a.navConnKey(key)
+		case lvlSchema:
+			a.navSchemaKey(key)
 		}
 	}
 	return a, a.navNeeds()
@@ -516,6 +580,23 @@ func (a *App) navTableKey(key string) (tea.Model, tea.Cmd) {
 		}
 	}
 	return a, nil
+}
+
+// navSchemaKey runs a schema action key: m pins / unpins the highlighted
+// schema (the cursor follows it to its new rank).
+func (a *App) navSchemaKey(key string) {
+	schema, ok := a.navHighlighted()
+	if !ok || key != "m" {
+		return
+	}
+	pinned := a.usage.TogglePin(a.schemaPinKey(), schema)
+	a.saveUsage()
+	a.navSelect(schema)
+	if pinned {
+		a.setOK(fmt.Sprintf(i18n.T("status.table.pinned"), schema))
+	} else {
+		a.setOK(fmt.Sprintf(i18n.T("status.table.unpinned"), schema))
+	}
 }
 
 // navConnKey runs a connection action key: e edits the highlighted
@@ -830,8 +911,10 @@ func (a *App) navFooter(w int) string {
 	case lvlConn:
 		segs = []string{"l " + i18n.T("navigator.connect"), "e " + i18n.T("modal.actions.edit"),
 			"n " + i18n.T("modal.actions.new"), "x " + i18n.T("modal.actions.delete")}
-	case lvlDB, lvlSchema:
+	case lvlDB:
 		segs = []string{"l " + i18n.T("navigator.open")}
+	case lvlSchema:
+		segs = []string{"l " + i18n.T("navigator.open"), "m " + i18n.T("tables.action.pin")}
 	default:
 		segs = []string{"l " + tableActionLabel(n.action), "c " + tableActionLabel("columns"),
 			"n " + tableActionLabel("count"), "x " + tableActionLabel("indexes"),

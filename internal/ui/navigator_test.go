@@ -547,7 +547,7 @@ func TestNavigatorCopyAndPin(t *testing.T) {
 		t.Fatalf("order after pin: %s", navNames(a))
 	}
 	navAt(t, a, lvlTable, "users")
-	if !strings.Contains(a.status, "users épinglée") {
+	if !strings.Contains(a.status, "épingle ajoutée : users") {
 		t.Fatalf("status %q", a.status)
 	}
 	press(a, "m")
@@ -775,4 +775,66 @@ func TestNavigatorView(t *testing.T) {
 	if v := a.View(); !strings.Contains(v, "audit") {
 		t.Fatalf("not scrolled back:\n%s", v)
 	}
+}
+
+// m on the schema level pins a schema: pinned schemas come first with ★,
+// the cursor follows, and the pin is kept apart from the table pins.
+func TestNavigatorPinSchema(t *testing.T) {
+	a, store := navigatorApp(t)
+	press(a, "space", "h") // schemas: billing, public (current)
+	navAt(t, a, lvlSchema, "public")
+	press(a, "m")
+	navAt(t, a, lvlSchema, "public")
+	if navNames(a) != "public,billing" || !store.Pinned(a.schemaPinKey(), "public") {
+		t.Fatalf("after pin: %s", navNames(a))
+	}
+	if store.Pinned(a.usageKey(), "public") {
+		t.Fatal("a schema pin must not land in the table keys")
+	}
+	if !strings.Contains(a.status, "épingle ajoutée : public") {
+		t.Fatalf("status %q", a.status)
+	}
+	es := a.navVisible()
+	if es[0].mark != "●★" || es[1].mark != "  " {
+		t.Fatalf("marks %q %q", es[0].mark, es[1].mark)
+	}
+	if !strings.Contains(a.View(), "m épingler") {
+		t.Fatal("the footer advertises m")
+	}
+	press(a, "j", "m", "m") // pin then unpin billing: back to its place
+	navAt(t, a, lvlSchema, "billing")
+	if navNames(a) != "public,billing" || store.Pinned(a.schemaPinKey(), "billing") {
+		t.Fatalf("after unpin: %s", navNames(a))
+	}
+	press(a, "k", "m") // nothing pinned any more: one-cell markers again
+	if es := a.navVisible(); navNames(a) != "billing,public" || es[1].mark != "●" || es[0].mark != "" {
+		t.Fatalf("unpinned: %s %q %q", navNames(a), es[0].mark, es[1].mark)
+	}
+}
+
+// With a pinned schema, arriving on the schema level lands on it rather than
+// on the default "public"; a schema chosen by the user keeps the cursor.
+func TestNavigatorLandsOnPinnedSchema(t *testing.T) {
+	a, store := navigatorApp(t)
+	press(a, "space", "h")
+	navAt(t, a, lvlSchema, "public") // nothing pinned
+	press(a, "esc")
+
+	store.TogglePin(a.schemaPinKey(), "billing")
+	press(a, "space", "h") // up from the tables of public
+	navAt(t, a, lvlSchema, "billing")
+	press(a, "h", "l") // down from the database
+	navAt(t, a, lvlSchema, "billing")
+	press(a, "esc")
+
+	store.TogglePin(a.schemaPinKey(), "public") // public is a favourite too
+	press(a, "space", "h")
+	navAt(t, a, lvlSchema, "public")
+	press(a, "esc")
+	store.TogglePin(a.schemaPinKey(), "public")
+
+	a.schema, a.schemas = "sales", []string{"billing", "public", "sales"}
+	a.schemaInfo.Schema = "sales"
+	press(a, "space", "h") // a schema the user chose: stay on it
+	navAt(t, a, lvlSchema, "sales")
 }

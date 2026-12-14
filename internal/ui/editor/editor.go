@@ -108,9 +108,17 @@ type Editor struct {
 	replaying  bool
 	isDot      bool
 
-	reg   register
-	undos []snapshot
-	redos []snapshot
+	reg register
+
+	// named registers ("a … "z, "0): regSel is the register chosen with
+	// "x for the command being typed (0 = none), regPend the " waiting for
+	// its name
+	regs     map[rune]register
+	regSel   rune
+	regPend  bool
+	regFresh bool // regSel was chosen by the key being handled
+	undos    []snapshot
+	redos    []snapshot
 
 	scroll  int
 	width   int
@@ -119,10 +127,12 @@ type Editor struct {
 
 	banner string // dim, non-editable line shown above the buffer
 
-	completions []string // candidate words for insert-mode completion
-	compActive  bool     // completion popup open
-	compItems   []string // filtered candidates
-	compSel     int      // selected candidate
+	completions []string            // candidate words for insert-mode completion
+	tableCols   map[string][]string // lower-cased table name → columns
+	compActive  bool                // completion popup open
+	compItems   []string            // filtered candidates
+	compSel     int                 // selected candidate; -1 = none (opened with an empty prefix)
+	compSource  CompletionSource    // host-supplied contextual candidates; nil = flat list only
 
 	cursorStyle   lipgloss.Style
 	selStyle      lipgloss.Style
@@ -161,6 +171,7 @@ func New() *Editor {
 	return &Editor{
 		lines:       [][]rune{{}},
 		marks:       map[rune]pos{},
+		regs:        map[rune]register{},
 		cursorStyle: lipgloss.NewStyle().Reverse(true),
 		selStyle:    lipgloss.NewStyle().Background(lipgloss.Color("24")).Foreground(lipgloss.Color("255")),
 		numStyle:    lipgloss.NewStyle().Foreground(lipgloss.Color("240")),
@@ -196,6 +207,11 @@ func (e *Editor) PendingKeys() string {
 		return d + e.searchInput + "▌"
 	}
 	s := ""
+	if e.regPend {
+		s += `"`
+	} else if e.regSel != 0 {
+		s += `"` + string(e.regSel)
+	}
 	if e.opCount > 0 {
 		s += itoa(e.opCount)
 	}
@@ -233,6 +249,31 @@ func (e *Editor) Value() string {
 	return strings.Join(parts, "\n")
 }
 
+// Offset returns the rune offset of the cursor in Value().
+func (e *Editor) Offset() int {
+	off := 0
+	for r := 0; r < e.row && r < len(e.lines); r++ {
+		off += len(e.lines[r]) + 1
+	}
+	return off + e.col
+}
+
+// Selection returns the text selected in visual / visual-line mode.
+func (e *Editor) Selection() (string, bool) {
+	a, b, ok := e.selRange()
+	if !ok {
+		return "", false
+	}
+	if e.mode == VisualLine {
+		parts := make([]string, 0, b.row-a.row+1)
+		for r := a.row; r <= b.row; r++ {
+			parts = append(parts, string(e.lines[r]))
+		}
+		return strings.Join(parts, "\n"), true
+	}
+	return e.extract(a, pos{b.row, b.col + 1}), true
+}
+
 func (e *Editor) SetValue(s string) {
 	raw := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
 	e.lines = make([][]rune, len(raw))
@@ -262,8 +303,13 @@ func (e *Editor) resetPending() {
 // idle reports whether no multi-key command is in progress (normal mode,
 // nothing pending): the boundary used to record dot-repeatable changes.
 func (e *Editor) idle() bool {
-	return e.mode == Normal && e.op == "" && e.count == 0 && e.prefix == "" &&
-		e.charPend == 0 && e.objPend == 0 && !e.searching
+	return e.mode == Normal && e.nothingPending()
+}
+
+// nothingPending reports whether no multi-key command is being typed.
+func (e *Editor) nothingPending() bool {
+	return e.op == "" && e.count == 0 && e.prefix == "" && e.charPend == 0 &&
+		e.objPend == 0 && !e.searching && !e.regPend && e.regSel == 0
 }
 
 // ---------------------------------------------------------------- helpers
@@ -360,6 +406,14 @@ func UseMemoryClipboard() {
 	writeClipboard = func(s string) error { mem = s; return nil }
 }
 
+// WriteClipboard copies text to the system clipboard (the in-memory one
+// after UseMemoryClipboard), for the host's own copy actions.
+func WriteClipboard(text string) error { return writeClipboard(text) }
+
+// ReadClipboard returns the system clipboard content (the in-memory one
+// after UseMemoryClipboard).
+func ReadClipboard() (string, error) { return readClipboard() }
+
 func (e *Editor) yankToClipboard(text string) {
 	_ = writeClipboard(text)
 }
@@ -388,9 +442,64 @@ func (e *Editor) syncReg() {
 	e.reg = register{text, false}
 }
 
-func (e *Editor) setReg(text string, linewise bool) {
+// validReg reports whether r names a register: "a–"z (A–Z append), "0–"9,
+// the unnamed register "", the clipboard "+ / "* and the black hole "_.
+func validReg(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+		r == '"' || r == '+' || r == '*' || r == '_'
+}
+
+// setReg stores deleted text; yankReg stores yanked text (which also goes
+// to "0). Both honour the register chosen with "x: a named register keeps
+// the text for itself (the unnamed register and the clipboard are left
+// alone, as in vim with clipboard=unnamed), "_ discards it.
+func (e *Editor) setReg(text string, linewise bool)  { e.store(text, linewise, false) }
+func (e *Editor) yankReg(text string, linewise bool) { e.store(text, linewise, true) }
+
+func (e *Editor) store(text string, linewise, yank bool) {
+	sel := e.regSel
+	e.regSel = 0
+	switch {
+	case sel == '_':
+		return
+	case sel >= 'A' && sel <= 'Z': // append
+		name := sel - 'A' + 'a'
+		old := e.regs[name]
+		switch {
+		case old.text == "":
+			e.regs[name] = register{text, linewise}
+		case old.linewise || linewise:
+			e.regs[name] = register{old.text + "\n" + text, true}
+		default:
+			e.regs[name] = register{old.text + text, false}
+		}
+		return
+	case (sel >= 'a' && sel <= 'z') || (sel >= '0' && sel <= '9'):
+		e.regs[sel] = register{text, linewise}
+		return
+	}
 	e.reg = register{text, linewise}
 	e.yankToClipboard(text)
+	if yank {
+		e.regs['0'] = e.reg
+	}
+}
+
+// pasteSource resolves (and consumes) the register a put reads from: the
+// one chosen with "x, else the unnamed register synced with the clipboard.
+func (e *Editor) pasteSource() register {
+	sel := e.regSel
+	e.regSel = 0
+	switch {
+	case sel == '_':
+		return register{}
+	case sel >= 'A' && sel <= 'Z':
+		return e.regs[sel-'A'+'a']
+	case (sel >= 'a' && sel <= 'z') || (sel >= '0' && sel <= '9'):
+		return e.regs[sel]
+	}
+	e.syncReg()
+	return e.reg
 }
 
 func maxInt(a, b int) int {
@@ -558,6 +667,15 @@ func (e *Editor) Update(msg tea.KeyMsg) {
 	}
 	e.ensureVisible()
 
+	// a register chosen with "x only applies to the command that follows
+	switch {
+	case e.regFresh:
+		e.regFresh = false
+	case e.regSel != 0 && e.op == "" && e.count == 0 && e.prefix == "" &&
+		e.charPend == 0 && e.objPend == 0 && !e.searching:
+		e.regSel = 0
+	}
+
 	// a change is complete once we are back to an idle normal mode
 	if rec && e.idle() && e.changed && !e.isDot {
 		e.lastChange = append([]tea.KeyMsg(nil), e.curKeys...)
@@ -621,8 +739,11 @@ func (e *Editor) updateInsert(msg tea.KeyMsg) {
 	if e.compActive && e.handleCompletionKey(key) {
 		return
 	}
-	if key == "ctrl+n" { // manual trigger
+	if key == "ctrl+n" { // manual trigger: an explicit request, the first item is selected
 		e.openCompletion(1)
+		if e.compActive && e.compSel < 0 {
+			e.compSel = 0
+		}
 		return
 	}
 
@@ -707,10 +828,13 @@ func (e *Editor) updateInsert(msg tea.KeyMsg) {
 				runes = []rune{' '}
 			}
 			e.insertRunes(runes)
-			// auto-open (or refresh) the completion popup while typing
+			// auto-open (or refresh) the completion popup while typing; a
+			// space opens it only when the source accepts an empty prefix
+			// there (a table after FROM, …): the prefix is then empty, below
+			// compAutoMinChars otherwise
 			if e.compActive {
 				e.refreshCompletion()
-			} else if len(runes) == 1 && classOf(runes[0]) == 1 {
+			} else if len(runes) == 1 && (classOf(runes[0]) == 1 || runes[0] == '.' || runes[0] == ' ') {
 				e.openCompletion(compAutoMinChars)
 			}
 		}

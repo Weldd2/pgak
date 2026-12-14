@@ -21,6 +21,17 @@ type Connection struct {
 	PasswordEnv string `json:"password_env,omitempty"`
 	Database    string `json:"database,omitempty"`
 	SSLMode     string `json:"sslmode,omitempty"`
+
+	// Color tints the header when the connection is open, to tell
+	// environments apart at a glance: red, orange, yellow, green, blue or
+	// purple.
+	Color string `json:"color,omitempty"`
+	// ReadOnly opens every transaction read-only: writes are refused by the
+	// server.
+	ReadOnly bool `json:"read_only,omitempty"`
+	// Confirm asks before running a destructive statement (DROP, TRUNCATE,
+	// UPDATE / DELETE without WHERE…).
+	Confirm bool `json:"confirm,omitempty"`
 }
 
 // Password resolves the password: keychain first, then PasswordEnv.
@@ -83,6 +94,26 @@ func kv(k, v string) string {
 type Config struct {
 	Connections []Connection `json:"connections"`
 	Language    string       `json:"language,omitempty"` // "en" or "fr", defaults to "en"
+	// MaxRows caps the rows loaded per statement (0 = DefaultMaxRows,
+	// negative = no limit).
+	MaxRows int `json:"max_rows,omitempty"`
+	// ExportDir is where result exports are written (default: the working
+	// directory). A leading ~/ is the home directory.
+	ExportDir string `json:"export_dir,omitempty"`
+}
+
+// DefaultMaxRows is the row cap applied when max_rows is not set.
+const DefaultMaxRows = 10000
+
+// RowLimit resolves MaxRows: 0 means no limit.
+func (cfg *Config) RowLimit() int {
+	switch {
+	case cfg.MaxRows == 0:
+		return DefaultMaxRows
+	case cfg.MaxRows < 0:
+		return 0
+	}
+	return cfg.MaxRows
 }
 
 func dir() (string, error) {
@@ -116,6 +147,15 @@ func HistoryPath() (string, error) {
 	return filepath.Join(d, "history.json"), nil
 }
 
+// UsagePath returns the table usage file path (favorite tables).
+func UsagePath() (string, error) {
+	d, err := dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(d, "usage.json"), nil
+}
+
 // LogPath returns the log file path.
 func LogPath() (string, error) {
 	d, err := dir()
@@ -140,7 +180,7 @@ func Load() (*Config, error) {
 	}
 	var cfg Config
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("config invalide (%s): %w", p, err)
+		return nil, fmt.Errorf("invalid config (%s): %w", p, err)
 	}
 	return &cfg, nil
 }

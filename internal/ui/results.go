@@ -26,12 +26,24 @@ type Results struct {
 
 	pendingY bool
 	pendingG bool
-	count    int // count prefix (0 = none)
+	pendingD bool // d: waiting for the second d (delete the row)
+	pendingE bool // e: waiting for the export format (c csv, j json)
+
+	sorted       bool // rows sorted with s / S
+	sortCol      int
+	sortDesc     bool
+	detail       bool // record view (v): the current row, vertically
+	detailScroll int
+	exportFmt    string // export asked by the last key, read by the app
+	nav          byte   // foreign key navigation asked by the last key (gd / gr), read by the app
+	count        int    // count prefix (0 = none)
 
 	searching                    bool   // typing in the / prompt
 	searchInput                  string // text being typed
 	searchQuery                  string // committed (or live) query
 	searchOrigRow, searchOrigCol int    // cursor position when / was pressed
+	hdrHit                       bool   // the last match was a column name…
+	hdrHitRow, hdrHitCol         int    // …which left the cursor here
 
 	width, height int
 	focused       bool
@@ -95,8 +107,11 @@ func (r *Results) SetData(cols []string, rows [][]string) {
 	r.Err = ""
 	r.curRow, r.curCol = 0, 0
 	r.scrollRow, r.scrollCol = 0, 0
-	r.pendingY, r.pendingG = false, false
+	r.pendingY, r.pendingG, r.pendingD, r.pendingE = false, false, false, false
+	r.sorted, r.detail, r.detailScroll, r.exportFmt = false, false, 0, ""
+	r.nav = 0
 	r.searching, r.searchInput, r.searchQuery = false, "", ""
+	r.hdrHit = false
 	r.CancelEdit()
 	r.draft, r.rowAction = nil, RowNone
 	r.widths = make([]int, len(cols))
@@ -149,6 +164,12 @@ func (r *Results) PendingKeys() string {
 	if r.pendingG {
 		s += "g"
 	}
+	if r.pendingD {
+		s += "d"
+	}
+	if r.pendingE {
+		s += "e"
+	}
 	return s
 }
 
@@ -177,6 +198,34 @@ func (r *Results) Update(msg tea.KeyMsg) {
 		r.updateEdit(msg)
 		return
 	}
+	if r.detail {
+		r.updateDetail(key)
+		return
+	}
+	if r.pendingD {
+		r.pendingD = false
+		r.count = 0
+		if key == "d" && len(r.Rows) > 0 {
+			if r.onDraft() { // nothing was written yet: just drop it
+				r.DiscardDraft()
+				r.Status = i18n.T("status.row.discarded")
+			} else {
+				r.rowAction = RowDelete
+			}
+		}
+		return
+	}
+	if r.pendingE {
+		r.pendingE = false
+		r.count = 0
+		switch key {
+		case "c":
+			r.exportFmt = "csv"
+		case "j":
+			r.exportFmt = "json"
+		}
+		return
+	}
 
 	if r.pendingY {
 		r.pendingY = false
@@ -186,11 +235,16 @@ func (r *Results) Update(msg tea.KeyMsg) {
 	}
 	if r.pendingG {
 		r.pendingG = false
-		if key == "g" {
+		switch key {
+		case "g":
 			if n := r.count; n > 0 {
 				r.curRow = clampInt(n-1, 0, len(r.Rows)-1)
 			} else {
 				r.curRow = 0
+			}
+		case "d", "r": // follow the foreign key of the cell / its references
+			if len(r.Rows) > 0 {
+				r.nav = key[0]
 			}
 		}
 		r.count = 0
@@ -211,6 +265,25 @@ func (r *Results) Update(msg tea.KeyMsg) {
 	case "y":
 		r.pendingY = true
 		r.count = 0
+		return
+	case "d":
+		r.pendingD = true
+		r.count = 0
+		return
+	case "e":
+		r.pendingE = true
+		r.count = 0
+		return
+	case "s", "S":
+		r.count = 0
+		r.sortBy(r.curCol, key == "S")
+		r.ensureVisible()
+		return
+	case "v": // record view
+		r.count = 0
+		if len(r.Rows) > 0 {
+			r.detail, r.detailScroll = true, 0
+		}
 		return
 	case "/":
 		r.searching = true
@@ -440,53 +513,99 @@ func (r *Results) matchesSearch(row, col int) bool {
 	return strings.Contains(strings.ToLower(r.cell(row, col)), strings.ToLower(r.searchQuery))
 }
 
-// searchFrom moves the cursor to the first match scanning row-major from
-// (row, col), wrapping around. inclusive includes the starting cell.
-func (r *Results) searchFrom(row, col int, inclusive bool) bool {
-	total := len(r.Rows) * len(r.Cols)
-	if total == 0 || r.searchQuery == "" {
+// matchesHeader reports whether the name of column col contains the query.
+func (r *Results) matchesHeader(col int) bool {
+	if r.searchQuery == "" {
 		return false
 	}
-	start := row*len(r.Cols) + col
+	return strings.Contains(strings.ToLower(r.Cols[col]), strings.ToLower(r.searchQuery))
+}
+
+// The search also looks at the column names. Positions are numbered
+// row-major with the header line first: 0..len(Cols)-1 are the column names,
+// then come the cells. A match on a column name moves the cursor to that
+// column, on the row it was on.
+
+// searchPos is the search position of the cursor: the header line while the
+// cursor still sits where a column name match put it, its cell otherwise.
+func (r *Results) searchPos() int {
+	if r.hdrHit && r.curRow == r.hdrHitRow && r.curCol == r.hdrHitCol {
+		return r.curCol
+	}
+	return (r.curRow+1)*len(r.Cols) + r.curCol
+}
+
+func (r *Results) matchesPos(idx int) bool {
+	n := len(r.Cols)
+	if idx < n {
+		return r.matchesHeader(idx)
+	}
+	return r.matchesSearch(idx/n-1, idx%n)
+}
+
+func (r *Results) gotoPos(idx int) {
+	n := len(r.Cols)
+	r.hdrHit = idx < n
+	if r.hdrHit {
+		r.curCol = idx
+	} else {
+		r.curRow, r.curCol = idx/n-1, idx%n
+	}
+	r.hdrHitRow, r.hdrHitCol = r.curRow, r.curCol
+	r.ensureVisible()
+}
+
+// searchFrom moves the cursor to the first match: a column name if one
+// matches (scanning from col, wrapping around), otherwise the first cell
+// scanning row-major from (row, col), wrapping around. inclusive includes
+// the starting cell.
+func (r *Results) searchFrom(row, col int, inclusive bool) bool {
+	n := len(r.Cols)
+	if n == 0 || r.searchQuery == "" {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if c := (col + i) % n; r.matchesHeader(c) {
+			r.curRow = row
+			r.gotoPos(c)
+			return true
+		}
+	}
+	total := len(r.Rows) * n
+	start := row*n + col
 	if !inclusive {
 		start++
 	}
 	for i := 0; i < total; i++ {
 		idx := ((start+i)%total + total) % total
-		rr, cc := idx/len(r.Cols), idx%len(r.Cols)
-		if r.matchesSearch(rr, cc) {
-			r.curRow, r.curCol = rr, cc
-			r.ensureVisible()
+		if r.matchesSearch(idx/n, idx%n) {
+			r.gotoPos(n + idx)
 			return true
 		}
 	}
 	return false
 }
 
-// jumpMatch moves to the n-th next (dir > 0) or previous (dir < 0) match.
+// jumpMatch moves to the n-th next (dir > 0) or previous (dir < 0) match,
+// column names included.
 func (r *Results) jumpMatch(dir int) {
-	if r.searchQuery == "" {
+	if r.searchQuery == "" || len(r.Cols) == 0 {
 		return
 	}
-	total := len(r.Rows) * len(r.Cols)
-	if total == 0 {
-		return
-	}
+	total := (len(r.Rows) + 1) * len(r.Cols)
 	step := 1
 	count := dir
 	if dir < 0 {
 		step = -1
 		count = -dir
 	}
-	row, col := r.curRow, r.curCol
+	pos := r.searchPos()
 	for ; count > 0; count-- {
-		start := row*len(r.Cols) + col
 		found := false
 		for i := 1; i <= total; i++ {
-			idx := ((start+step*i)%total + total) % total
-			rr, cc := idx/len(r.Cols), idx%len(r.Cols)
-			if r.matchesSearch(rr, cc) {
-				row, col = rr, cc
+			idx := ((pos+step*i)%total + total) % total
+			if r.matchesPos(idx) {
+				pos = idx
 				found = true
 				break
 			}
@@ -496,8 +615,7 @@ func (r *Results) jumpMatch(dir int) {
 			return
 		}
 	}
-	r.curRow, r.curCol = row, col
-	r.ensureVisible()
+	r.gotoPos(pos)
 }
 
 func (r *Results) ensureVisible() {
@@ -533,17 +651,23 @@ func (r *Results) View() string {
 	if r.Empty() {
 		return r.dimStyle.Render(i18n.T("results.empty"))
 	}
+	if r.detail && r.curRow < len(r.Rows) {
+		return r.detailView()
+	}
 	var sb strings.Builder
 
 	// header
 	var hd strings.Builder
 	for c := r.scrollCol; c < len(r.Cols); c++ {
-		cell := padCell(r.Cols[c], r.widths[c])
-		if r.focused && c == r.curCol {
-			hd.WriteString(r.headStyle.Underline(true).Render(cell))
-		} else {
-			hd.WriteString(r.headStyle.Render(cell))
+		cell := padCell(r.headerLabel(c), r.widths[c])
+		st := r.headStyle
+		if r.matchesHeader(c) {
+			st = r.matchStyle
 		}
+		if r.focused && c == r.curCol {
+			st = st.Underline(true)
+		}
+		hd.WriteString(st.Render(cell))
 		hd.WriteString(r.dimStyle.Render(" │ "))
 		if lipgloss.Width(hd.String()) > r.width {
 			break

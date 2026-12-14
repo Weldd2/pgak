@@ -70,17 +70,6 @@ func NewSelectModal(title string, items []SelectItem) *SelectModal {
 	return m
 }
 
-// Select moves the cursor to the item holding the given value, if any.
-func (m *SelectModal) Select(value any) {
-	for pos, i := range m.filtered {
-		if m.items[i].Value == value {
-			m.cursor, m.onSearch = pos, false
-			m.ensureVisible()
-			return
-		}
-	}
-}
-
 func (m *SelectModal) SetSize(w, h int) { m.width, m.height = w, h }
 
 func (m *SelectModal) InsertMode() bool { return m.insert }
@@ -303,25 +292,8 @@ func (m *SelectModal) View() string {
 
 	lh := m.listHeight()
 	for i := 0; i < lh; i++ {
-		idx := m.scroll + i
 		sb.WriteByte('\n')
-		if idx >= len(m.filtered) {
-			continue
-		}
-		label, desc := lineOf(m.items[m.filtered[idx]], m.hscroll)
-		line := label
-		if desc != "" {
-			if label != "" || m.hscroll == 0 {
-				line += "  "
-			}
-			line += m.dimStyle.Render(desc)
-		}
-		line = truncLine(line, m.width-2)
-		if idx == m.cursor && !(m.onSearch && !m.insert) {
-			sb.WriteString(m.curStyle.Render("▸ ") + line)
-		} else {
-			sb.WriteString("  " + line)
-		}
+		sb.WriteString(m.listLine(m.scroll+i, m.width))
 	}
 
 	sb.WriteByte('\n')
@@ -340,10 +312,37 @@ func (m *SelectModal) View() string {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
+		// whole actions only: the ones that do not fit give way to "…"
 		for _, k := range keys {
-			foot += " · " + k + " " + m.Actions[k]
+			seg := " · " + k + " " + m.Actions[k]
+			if lipgloss.Width(foot+seg) > m.width {
+				foot += " …"
+				break
+			}
+			foot += seg
 		}
 	}
 	sb.WriteString(m.dimStyle.Render(truncLine(foot, m.width)))
 	return sb.String()
+}
+
+// listLine renders the list row of the idx-th filtered item in w cells
+// (cursor marker included); empty past the end of the list.
+func (m *SelectModal) listLine(idx, w int) string {
+	if idx >= len(m.filtered) {
+		return ""
+	}
+	label, desc := lineOf(m.items[m.filtered[idx]], m.hscroll)
+	line := label
+	if desc != "" {
+		if label != "" || m.hscroll == 0 {
+			line += "  "
+		}
+		line += m.dimStyle.Render(desc)
+	}
+	line = truncLine(line, w-2)
+	if idx == m.cursor && !(m.onSearch && !m.insert) {
+		return m.curStyle.Render("▸ ") + line
+	}
+	return "  " + line
 }

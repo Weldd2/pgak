@@ -25,6 +25,22 @@ func (e *Editor) preKey(msg tea.KeyMsg) (string, bool) {
 		e.handleTextObjectKey(key)
 		return key, true
 	}
+	// "x: register for the command that follows
+	if e.regPend {
+		e.regPend = false
+		rs := []rune(key)
+		if msg.Type == tea.KeyRunes && len(rs) == 1 && validReg(rs[0]) {
+			e.regSel, e.regFresh = rs[0], true
+		} else {
+			e.regSel = 0
+			e.resetPending()
+		}
+		return key, true
+	}
+	if key == `"` && e.prefix == "" {
+		e.regPend = true
+		return key, true
+	}
 	// count prefix (a bare 0 is the "first column" motion)
 	if e.prefix == "" && len(key) == 1 && key[0] >= '0' && key[0] <= '9' {
 		if !(key == "0" && e.count == 0) {
@@ -431,7 +447,7 @@ func (e *Editor) applyLinewiseOp(from, to int) {
 	to = clampInt(to, 0, len(e.lines)-1)
 	switch op {
 	case "y":
-		e.setReg(e.linesText(from, to), true)
+		e.yankReg(e.linesText(from, to), true)
 		e.row = from
 		e.clamp()
 	case "d":
@@ -478,7 +494,7 @@ func (e *Editor) applyCharwiseOp(a, b pos) {
 	}
 	switch op {
 	case "y":
-		e.setReg(e.extract(a, b), false)
+		e.yankReg(e.extract(a, b), false)
 		e.row, e.col = a.row, a.col
 		e.clamp()
 	case "d":
@@ -681,15 +697,15 @@ func (e *Editor) insertAt(p pos, text string) pos {
 // paste puts the register after/before the cursor n times. cursorAfter
 // (gp/gP) leaves the cursor just after the pasted text.
 func (e *Editor) paste(after, cursorAfter bool, n int) {
-	e.syncReg()
-	if e.reg.text == "" {
+	reg := e.pasteSource()
+	if reg.text == "" {
 		return
 	}
 	n = maxInt(1, n)
-	if e.reg.linewise {
+	if reg.linewise {
 		var ins [][]rune
 		for i := 0; i < n; i++ {
-			for _, l := range strings.Split(e.reg.text, "\n") {
+			for _, l := range strings.Split(reg.text, "\n") {
 				ins = append(ins, []rune(l))
 			}
 		}
@@ -712,11 +728,11 @@ func (e *Editor) paste(after, cursorAfter bool, n int) {
 	if after && len(e.line()) > 0 {
 		col++
 	}
-	end := e.insertAt(pos{e.row, col}, strings.Repeat(e.reg.text, n))
+	end := e.insertAt(pos{e.row, col}, strings.Repeat(reg.text, n))
 	if cursorAfter {
 		e.row, e.col = end.row, end.col
 		if e.col > e.maxColAt(e.row) { // past the end: vim goes to the next line start
-			if e.row < len(e.lines)-1 && strings.Contains(e.reg.text, "\n") {
+			if e.row < len(e.lines)-1 && strings.Contains(reg.text, "\n") {
 				e.row++
 				e.col = 0
 			}

@@ -327,6 +327,8 @@ The title shows the path (`connection / database / schema`). On a narrow termina
 | `/` | filter the level (fuzzy): `↵` keeps the filter, `esc` clears it; changing level clears it too |
 | `esc` / `q` | close |
 
+On the schemas, `m` pins / unpins the highlighted schema: pinned schemas come first (`★`), `●` marks the current one. While the current schema is still the default `public` (and it is not pinned), arriving on the schemas puts the cursor on the first pinned one. Like table pins they live in `usage.json`, per database, shared across connections.
+
 Connecting or switching database runs in the background: the navigator stays open (`connecting…` on the entry) and `esc` cancels. On success it descends into the new connection / database; on failure it stays on the entry, the error in the status bar.
 
 On the tables — pinned ones first (`★`), then the most used (see `usage.json` below), then alphabetically:
@@ -704,6 +706,8 @@ Le titre affiche le chemin (`connexion / base / schéma`). Sur un terminal étro
 | `l` (`→`, `↵`) | ouvrir l'entrée : se connecter à une connexion, passer sur une base, faire d'un schéma le schéma courant (search_path), puis lister ses enfants — sans reconnexion si c'est déjà l'entrée courante ; sur une table, lancer `SELECT * … LIMIT 100` (ou l'action choisie dans `ctrl+t`) et fermer |
 | `/` | filtrer le niveau (recherche floue) : `↵` garde le filtre, `esc` l'efface ; changer de niveau l'efface aussi |
 | `esc` / `q` | fermer |
+
+Sur les schémas, `m` épingle / désépingle le schéma surligné : les schémas épinglés viennent en premier (`★`), `●` marque le schéma courant. Tant que le schéma courant est le `public` par défaut (et qu'il n'est pas épinglé), l'arrivée sur les schémas place le curseur sur le premier épinglé. Comme les épingles de tables, elles sont dans `usage.json`, par base, partagées entre connexions.
 
 La connexion ou le changement de base se font en arrière-plan : le navigateur reste ouvert (`connexion…` sur l'entrée) et `esc` annule. En cas de succès il descend dans la nouvelle connexion / base ; en cas d'échec il reste sur l'entrée, l'erreur dans la barre d'état.
 

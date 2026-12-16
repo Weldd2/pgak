@@ -678,8 +678,8 @@ const (
 	navParentMin    = 80 // inner width from which the parent pane shows
 	navPreviewMin   = 40 // inner width from which the preview pane shows
 	navChrome       = 4  // title, two separators, footer
-	navMaxWidth     = 120
-	navMaxBodyLines = 26
+	navMaxWidth     = 160
+	navMaxBodyLines = 40
 )
 
 // navWidth / navHeight are the inner size of the navigator box (border and

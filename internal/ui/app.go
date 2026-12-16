@@ -5,9 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
-	"os/exec"
-	"sort"
 	"strings"
 	"time"
 
@@ -18,6 +15,7 @@ import (
 	"github.com/Weldd2/pgak/internal/history"
 	"github.com/Weldd2/pgak/internal/i18n"
 	"github.com/Weldd2/pgak/internal/ui/editor"
+	"github.com/Weldd2/pgak/internal/usage"
 )
 
 type Zone int
@@ -31,13 +29,10 @@ const (
 
 // modal purposes
 const (
-	purpConn     = "conn"
-	purpDB       = "db"
-	purpSchema   = "schema"
 	purpHistory  = "history"
 	purpQuick    = "quick"
-	purpTable    = "table"
 	purpLanguage = "language"
+	purpNav      = "nav" // gr: pick the foreign key to follow
 )
 
 // help overlay kinds (showHelp)
@@ -59,6 +54,13 @@ type App struct {
 	databases []string
 	schemas   []string
 
+	// schemaInfo describes the current schema (tables, columns, foreign
+	// keys); nil until loaded, reloaded on connection, schema change and
+	// after DDL statements.
+	schemaInfo *db.SchemaInfo
+	usage      *usage.Store // table usage and pins; nil = not tracked
+	compFlat   []string     // flat completion list of schemaInfo (tables, columns, keywords)
+
 	zone      Zone // selected window
 	focused   bool // false = window-selection mode, true = zone has focus
 	headerSel int  // 0 connexion, 1 database, 2 schema
@@ -71,16 +73,24 @@ type App struct {
 
 	modal       *SelectModal
 	modalPurp   string
-	tableAction string // pending quick action needing a table
+	nav         *Navigator // connection → database → schema → table navigator (space)
 	form        *ConnForm
 	showHelp    string // help overlay (?): helpNone, helpResults or helpWindow
 	confirmQuit bool   // quit confirmation overlay (q)
+
+	// destructive statements waiting for a confirmation (connections with
+	// "confirm"): the script to run and the reasons shown in the overlay
+	confirmSQL string
+	lastSQL    string // last script sent to the server
+
+	confirmDel *rowDelete // row waiting for a delete confirmation (dd)
+	confirmWhy []string
 
 	recent   []string                                         // connection names, last opened first
 	connTest func(c config.Connection, password string) error // tests a connection before it is saved
 	testSeq  int                                              // id of the running form test (stale results are dropped)
 
-	initialConn string // --connexion or restored session: connect at startup
+	initialConn string // --connection or restored session: connect at startup
 	initialDB   string // database to open at startup (restored session)
 
 	width, height int
@@ -88,7 +98,10 @@ type App struct {
 	status    string
 	statusErr bool
 	busy      bool
-	resInfo   string // "42 lignes · 12ms"
+	cancel    context.CancelFunc // cancels the running operation (busy)
+	canceling bool               // cancel requested, waiting for the outcome
+	txStatus  byte               // transaction state of the session (db.Tx*)
+	resInfo   string             // "42 lignes · 12ms"
 }
 
 func NewApp(cfg *config.Config, hist *history.History) *App {
@@ -103,15 +116,23 @@ func NewApp(cfg *config.Config, hist *history.History) *App {
 			return db.Test(context.Background(), c, password)
 		},
 	}
+	a.ed.SetCompletionSource(a.completionSource)
 	return a
 }
 
+// SetUsage sets the table usage store, fed by the executed statements. A
+// nil store (the default) disables the tracking.
+func (a *App) SetUsage(s *usage.Store) { a.usage = s }
+
+// usageKey is the usage store key of the current database and schema.
+func (a *App) usageKey() string { return usage.Key(a.database, a.schema) }
+
 // SetInitialConnection makes the app connect to the named saved connection
-// at startup (--connexion) instead of opening the picker.
+// at startup (--connection) instead of opening the picker.
 func (a *App) SetInitialConnection(name string) { a.initialConn = name }
 
 // RestoreSession restores the last session (connection, database, schema,
-// editor content). --connexion, when set, keeps priority for the connection.
+// editor content). --connection, when set, keeps priority for the connection.
 func (a *App) RestoreSession(s *config.Session) {
 	if s == nil {
 		return
@@ -141,8 +162,35 @@ func (a *App) saveSession() {
 		Recent:     a.recent,
 	}
 	if err := s.Save(); err != nil {
-		log.Printf("session: sauvegarde: %v", err)
+		log.Printf("session: save: %v", err)
 	}
+}
+
+// begin marks the app busy and returns the context of the operation that
+// starts: esc / ctrl+c cancel it, every other key waits for its outcome.
+func (a *App) begin() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	a.busy, a.canceling, a.cancel = true, false, cancel
+	return ctx
+}
+
+// end is called with the outcome of the operation started by begin.
+func (a *App) end() {
+	if a.cancel != nil {
+		a.cancel() // release the context
+	}
+	a.busy, a.canceling, a.cancel = false, false, nil
+}
+
+// errText is the user-facing message of a failed statement.
+func errText(err error) string {
+	switch {
+	case db.IsCanceled(err):
+		return i18n.T("status.canceled")
+	case errors.Is(err, db.ErrConnLost):
+		return fmt.Sprintf(i18n.T("status.error.connlost"), err.Error())
+	}
+	return err.Error()
 }
 
 func (a *App) quit() (tea.Model, tea.Cmd) {
@@ -157,261 +205,21 @@ func (a *App) Init() tea.Cmd {
 		return nil
 	}
 
-	// --connexion or restored session: connect right away
+	// --connection or restored session: connect right away
 	if a.initialConn != "" {
 		if c, ok := a.cfg.Get(a.initialConn); ok {
-			a.busy = true
 			a.setOK(fmt.Sprintf(i18n.T("status.connecting"), c.Name))
-			return connectCmd(c, a.initialDB)
+			return connectCmd(a.begin(), c, a.initialDB)
 		}
 		a.setErr(fmt.Sprintf(i18n.T("status.error.unknown"), a.initialConn))
 	}
-	// open the connection selector right away (or the form if none saved)
+	// open the navigator on the connections right away (or the form if
+	// none is saved)
 	if len(a.cfg.Connections) == 0 {
 		a.form = NewConnForm(nil)
-	} else {
-		a.openConnModal()
+		return nil
 	}
-	return nil
-}
-
-// ------------------------------------------------------------ async msgs
-
-// connTestMsg is the outcome of the mandatory test run when the connection
-// form is submitted.
-type connTestMsg struct {
-	seq int
-	res *FormResult
-	err error
-}
-
-// connTestCmd tries to open the connection described by the form, with the
-// typed password (nothing is saved yet).
-func (a *App) connTestCmd(res *FormResult) tea.Cmd {
-	a.testSeq++
-	seq, test := a.testSeq, a.connTest
-	return func() tea.Msg {
-		c, pw := res.Conn, res.Password
-		if pw == "" && c.PasswordEnv != "" {
-			pw = os.Getenv(c.PasswordEnv) // same fallback as a real connection
-		}
-		log.Printf("test connexion: name=%s host=%s port=%d user=%s db=%s sslmode=%s",
-			c.Name, c.Host, c.Port, c.User, c.Database, c.SSLMode)
-		err := test(c, pw)
-		if err != nil {
-			log.Printf("test connexion: échec: %v", err)
-		}
-		return connTestMsg{seq: seq, res: res, err: err}
-	}
-}
-
-// saveConnection stores a connection whose test passed, then opens it when
-// it is the active one or when nothing is connected yet.
-func (a *App) saveConnection(res *FormResult) (tea.Model, tea.Cmd) {
-	a.cfg.Upsert(res.OldName, res.Conn)
-	if res.OldName != "" && res.OldName != res.Conn.Name {
-		_ = config.DeleteStoredPassword(res.OldName)
-		for i, n := range a.recent {
-			if n == res.OldName {
-				a.recent[i] = res.Conn.Name
-			}
-		}
-	}
-	if err := a.cfg.Save(); err != nil {
-		a.setErr(fmt.Sprintf(i18n.T("status.error.configsave"), err.Error()))
-	} else if err := config.SetStoredPassword(res.Conn.Name, res.Password); err != nil {
-		a.setErr(fmt.Sprintf(i18n.T("status.error.keychain"), err.Error()))
-	} else {
-		a.setOK(fmt.Sprintf(i18n.T("status.saved"), res.Conn.Name))
-	}
-	switch {
-	case res.OldName != "" && res.OldName == a.connName: // edited the active one
-		a.busy = true
-		return a, connectCmd(res.Conn, a.database)
-	case a.client == nil: // not connected yet: it just passed the test, open it
-		a.busy = true
-		return a, connectCmd(res.Conn, "")
-	}
-	return a, nil
-}
-
-// touchRecent moves a connection to the front of the last-opened list.
-func (a *App) touchRecent(name string) {
-	out := []string{name}
-	for _, n := range a.recent {
-		if n != name {
-			out = append(out, n)
-		}
-	}
-	a.recent = out
-}
-
-type connectedMsg struct {
-	client    *db.Client
-	databases []string
-	schemas   []string
-	connName  string
-	err       error
-}
-
-// stmtResult is the outcome of one statement of a multi-statement run.
-type stmtResult struct {
-	sql string
-	res *db.Result
-	err error
-}
-
-type queryDoneMsg struct {
-	query   string       // full editor text (for the history)
-	results []stmtResult // one per statement, in order
-	err     error        // global failure (search_path), nothing was run
-}
-
-type tablesMsg struct {
-	tables []string
-	action string
-	err    error
-}
-
-type editorFinishedMsg struct {
-	err error
-}
-
-// cellUpdatedMsg is the outcome of a cell edition (UPDATE on the source table).
-type cellUpdatedMsg struct {
-	tab     *resultTab
-	col     int
-	keyCols []int    // result columns holding the primary key
-	keyVals []string // key of the updated row
-	value   string   // stored value as rendered by the server
-	column  string   // table column name
-	err     error
-}
-
-// updateCellCmd runs the UPDATE of one cell and returns the stored value.
-func updateCellCmd(client *db.Client, tab *resultTab, t db.EditTarget, keyVals []string, col int, value string) tea.Cmd {
-	keyCols := make([]int, len(t.Key))
-	for i, k := range t.Key {
-		keyCols[i] = k.Col
-	}
-	return func() tea.Msg {
-		stored, err := client.UpdateCell(context.Background(), t, keyVals, value)
-		if err != nil {
-			log.Printf("édition: %s.%s.%s: %v", t.Schema, t.Table, t.Column, err)
-		}
-		return cellUpdatedMsg{tab: tab, col: col, keyCols: keyCols, keyVals: keyVals,
-			value: stored, column: t.Column, err: err}
-	}
-}
-
-// rowInsertedMsg is the outcome of the insertion of the draft row.
-type rowInsertedMsg struct {
-	tab    *resultTab
-	table  string
-	stored map[int]string // stored values by result column
-	err    error
-}
-
-// insertRowCmd runs the INSERT of the draft row and returns the stored row.
-func insertRowCmd(client *db.Client, tab *resultTab, t db.InsertTarget, values map[int]string) tea.Cmd {
-	return func() tea.Msg {
-		stored, err := client.InsertRow(context.Background(), t, values)
-		if err != nil {
-			log.Printf("insertion: %s.%s: %v", t.Schema, t.Table, err)
-		}
-		return rowInsertedMsg{tab: tab, table: t.Table, stored: stored, err: err}
-	}
-}
-
-type completionsMsg struct {
-	tables  []string
-	columns []string
-	err     error
-}
-
-// completionsCmd fetches table and column names of a schema to feed the
-// editor autocompletion.
-func completionsCmd(client *db.Client, schema string) tea.Cmd {
-	return func() tea.Msg {
-		ctx := context.Background()
-		tables, err := client.ListTables(ctx, schema)
-		if err != nil {
-			return completionsMsg{err: err}
-		}
-		columns, err := client.ListColumns(ctx, schema)
-		if err != nil {
-			return completionsMsg{err: err}
-		}
-		return completionsMsg{tables: tables, columns: columns}
-	}
-}
-
-func connectCmd(c config.Connection, database string) tea.Cmd {
-	return func() tea.Msg {
-		ctx := context.Background()
-		log.Printf("connexion: name=%s host=%s port=%d user=%s db=%s sslmode=%s",
-			c.Name, c.Host, c.Port, c.User, database, c.SSLMode)
-		if c.PasswordEnv != "" && c.Password() == "" {
-			err := fmt.Errorf(i18n.T("status.error.envvar"), c.PasswordEnv)
-			log.Printf("connexion: %v", err)
-			return connectedMsg{connName: c.Name, err: err}
-		}
-		client, err := db.Connect(ctx, c, database)
-		if err != nil {
-			log.Printf("connexion: échec: %v", err)
-			return connectedMsg{connName: c.Name, err: err}
-		}
-		dbs, err := client.ListDatabases(ctx)
-		if err != nil {
-			log.Printf("connexion: liste des bases: %v", err)
-			client.Close(ctx)
-			return connectedMsg{connName: c.Name, err: err}
-		}
-		schemas, err := client.ListSchemas(ctx)
-		if err != nil {
-			log.Printf("connexion: liste des schémas: %v", err)
-			client.Close(ctx)
-			return connectedMsg{connName: c.Name, err: err}
-		}
-		log.Printf("connexion: ok (%d bases, %d schémas)", len(dbs), len(schemas))
-		return connectedMsg{client: client, databases: dbs, schemas: schemas, connName: c.Name}
-	}
-}
-
-// queryCmd runs every statement of sql (split on top-level semicolons)
-// sequentially on the connection, one result per statement.
-func queryCmd(client *db.Client, schema, sql string) tea.Cmd {
-	stmts := db.SplitStatements(sql)
-	if len(stmts) == 0 {
-		stmts = []string{sql}
-	}
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err := client.SetSearchPath(ctx, schema)
-		cancel()
-		if err != nil {
-			log.Printf("requête: set search_path %s: %v", schema, err)
-			return queryDoneMsg{query: sql, err: fmt.Errorf("set search_path %s : %w", schema, err)}
-		}
-		results := make([]stmtResult, 0, len(stmts))
-		for _, st := range stmts {
-			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-			res, err := client.Query(ctx, st)
-			cancel()
-			if err != nil {
-				log.Printf("requête: échec: %v — sql: %s", err, strings.Join(strings.Fields(st), " "))
-			}
-			results = append(results, stmtResult{sql: st, res: res, err: err})
-		}
-		return queryDoneMsg{query: sql, results: results}
-	}
-}
-
-func tablesCmd(client *db.Client, schema, action string) tea.Cmd {
-	return func() tea.Msg {
-		tables, err := client.ListTables(context.Background(), schema)
-		return tablesMsg{tables: tables, action: action, err: err}
-	}
+	return a.openNavigator(lvlConn, "")
 }
 
 // ---------------------------------------------------------------- update
@@ -424,14 +232,21 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case connectedMsg:
-		a.busy = false
+		a.end()
+		var pending *navPending // what the navigator was waiting for
+		if a.nav != nil {
+			pending, a.nav.pending = a.nav.pending, nil
+		}
 		if msg.err != nil {
-			a.setErr(fmt.Sprintf("connexion « %s » : %v", msg.connName, msg.err))
-			// not connected to anything: back to the picker, on the failing
-			// connection, so it can be edited (e) or another one chosen
-			if a.client == nil && a.modal == nil && a.form == nil && len(a.cfg.Connections) > 0 {
-				a.openConnModal()
-				a.modal.Select(msg.connName)
+			a.setErr(fmt.Sprintf(i18n.T("status.error.connect"), msg.connName, errText(msg.err)))
+			switch {
+			case a.nav != nil: // it stays where it was, on the failing entry
+				a.navConnected(pending, false)
+			case a.client == nil && a.modal == nil && a.form == nil && len(a.cfg.Connections) > 0:
+				// not connected to anything: the navigator on the failing
+				// connection, so it can be edited (e) or another one chosen
+				a.openNavigator(lvlConn, "")
+				a.navSelect(msg.connName)
 			}
 			return a, nil
 		}
@@ -439,6 +254,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.client.Close(context.Background())
 		}
 		a.client = msg.client
+		a.schemaInfo = nil // another database: reloaded below
+		a.txStatus = db.TxIdle
 		a.connName = msg.connName
 		a.database = msg.client.Database
 		a.databases = msg.databases
@@ -454,6 +271,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.setOK(fmt.Sprintf(i18n.T("status.connected"), msg.connName, a.database))
 		a.touchRecent(msg.connName)
 		a.saveSession()
+		if a.nav != nil {
+			a.navConnected(pending, true)
+			return a, tea.Batch(completionsCmd(a.client, a.schema), a.navNeeds())
+		}
 		return a, completionsCmd(a.client, a.schema)
 
 	case connTestMsg:
@@ -470,45 +291,41 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case completionsMsg:
 		if msg.err != nil {
-			log.Printf("complétion: %v", msg.err)
+			log.Printf("completion: %v", msg.err)
 			return a, nil
 		}
-		a.ed.SetCompletions(buildCompletions(msg.tables, msg.columns))
+		if msg.info.Schema != a.schema {
+			return a, nil // the schema changed meanwhile: its own load is on the way
+		}
+		a.applySchemaInfo(msg.info)
 		return a, nil
 
+	case navSchemaMsg:
+		return a.navSchemaLoaded(msg)
+
 	case queryDoneMsg:
-		a.busy = false
+		a.end()
+		a.txStatus = msg.tx
 		if msg.err != nil {
-			a.setErr(msg.err.Error())
+			a.setErr(errText(msg.err))
 			return a, nil
 		}
 		// a single failing statement: keep the previous results and the focus
 		if len(msg.results) == 1 && msg.results[0].err != nil {
-			a.setErr(msg.results[0].err.Error())
+			a.setErr(errText(msg.results[0].err))
 			return a, nil
+		}
+		if msg.append {
+			return a.appendTab(msg)
 		}
 		a.tabs = a.tabs[:0]
 		firstErr, nErr := -1, 0
 		for i, r := range msg.results {
-			t := &resultTab{sql: r.sql, label: tabLabel(r.sql), res: NewResults(),
-				result: r.res, connName: a.connName, database: a.database}
-			t.res.CanEdit = canEditFunc(r.res)
-			if r.res != nil {
-				t.res.InsertSQL = r.res.InsertSQL
-			}
-			if r.err != nil {
-				t.err = true
-				t.res.SetError(r.err.Error())
-				t.info = i18n.T("results.info.error")
+			t := a.newResultTab(r)
+			if t.err {
 				nErr++
 				if firstErr < 0 {
 					firstErr = i
-				}
-			} else {
-				t.res.SetData(r.res.Columns, r.res.Rows)
-				t.info = fmt.Sprintf(i18n.T("results.info.rows"), len(r.res.Rows), r.res.Duration.Round(time.Millisecond))
-				if !r.res.IsSelect {
-					t.info = fmt.Sprintf(i18n.T("results.info.affected"), r.res.Affected, r.res.Duration.Round(time.Millisecond))
 				}
 			}
 			a.tabs = append(a.tabs, t)
@@ -525,29 +342,19 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.hist.Add(msg.query, a.connName, a.database)
 			_ = a.hist.Save()
 		}
+		a.recordUsage(msg.results)
 		a.zone = ZoneResults
 		a.focused = true
 		a.selectTab(maxInt(firstErr, 0)) // also calls layout()
-		return a, nil
-
-	case tablesMsg:
-		a.busy = false
-		if msg.err != nil {
-			a.setErr(msg.err.Error())
-			return a, nil
+		if a.client != nil && ranDDL(msg.results) {
+			return a, completionsCmd(a.client, a.schema) // tables or columns may have changed
 		}
-		items := make([]SelectItem, len(msg.tables))
-		for i, t := range msg.tables {
-			items[i] = SelectItem{Label: t, Value: t}
-		}
-		a.tableAction = msg.action
-		a.openModal(purpTable, fmt.Sprintf(i18n.T("modal.tables"), a.schema), items)
 		return a, nil
 
 	case cellUpdatedMsg:
-		a.busy = false
+		a.end()
 		if msg.err != nil {
-			a.setErr(fmt.Sprintf(i18n.T("status.error.cell"), msg.err.Error()))
+			a.setErr(fmt.Sprintf(i18n.T("status.error.cell"), errText(msg.err)))
 			return a, nil
 		}
 		// refresh every displayed row of that record (joins may repeat it)
@@ -560,13 +367,23 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case rowInsertedMsg:
-		a.busy = false
+		a.end()
 		if msg.err != nil { // the draft stays, to be fixed and retried
-			a.setErr(fmt.Sprintf(i18n.T("status.error.row"), msg.err.Error()))
+			a.setErr(fmt.Sprintf(i18n.T("status.error.row"), errText(msg.err)))
 			return a, nil
 		}
 		msg.tab.res.CommitDraft(msg.stored)
 		a.setOK(fmt.Sprintf(i18n.T("status.row.inserted"), msg.table))
+		return a, nil
+
+	case rowDeletedMsg:
+		a.end()
+		if msg.err != nil {
+			a.setErr(fmt.Sprintf(i18n.T("status.error.rowdelete"), errText(msg.err)))
+			return a, nil
+		}
+		msg.del.tab.res.RemoveRows(msg.del.keyCols, msg.del.keyVals)
+		a.setOK(fmt.Sprintf(i18n.T("status.row.deleted"), msg.n, msg.del.target.Table))
 		return a, nil
 
 	case editorFinishedMsg:
@@ -590,6 +407,63 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return a, nil
 }
 
+// applySchemaInfo caches the description of the current schema and feeds
+// the editor completion with it.
+func (a *App) applySchemaInfo(info *db.SchemaInfo) {
+	a.schemaInfo = info
+	cols := info.ColumnNames()
+	a.compFlat = buildCompletions(info.Tables, cols)
+	a.ed.SetCompletions(a.compFlat)
+	a.ed.SetTableColumns(cols)
+}
+
+// newResultTab builds the tab of one statement of a run.
+func (a *App) newResultTab(r stmtResult) *resultTab {
+	t := &resultTab{sql: r.sql, label: tabLabel(r.sql), res: NewResults(),
+		result: r.res, connName: a.connName, database: a.database}
+	t.res.CanEdit = canEditFunc(r.res)
+	if r.res != nil {
+		t.res.InsertSQL = r.res.InsertSQL
+	}
+	if r.err != nil {
+		t.err = true
+		t.res.SetError(errText(r.err))
+		t.info = i18n.T("results.info.error")
+		return t
+	}
+	t.res.SetData(r.res.Columns, r.res.Rows)
+	t.info = fmt.Sprintf(i18n.T("results.info.rows"), len(r.res.Rows), r.res.Duration.Round(time.Millisecond))
+	switch {
+	case r.res.Truncated:
+		t.info = fmt.Sprintf(i18n.T("results.info.truncated"), len(r.res.Rows), r.res.Duration.Round(time.Millisecond))
+	case !r.res.IsSelect:
+		t.info = fmt.Sprintf(i18n.T("results.info.affected"), r.res.Affected, r.res.Duration.Round(time.Millisecond))
+	}
+	return t
+}
+
+// appendTab adds the result of a foreign key hop (gd / gr) after the
+// existing tabs and selects it. A failure never gets here: like any single
+// failing statement, it is reported in the status bar and the tabs stay.
+// The editor and the history are left alone.
+func (a *App) appendTab(msg queryDoneMsg) (tea.Model, tea.Cmd) {
+	if len(msg.results) == 0 { // canceled before the statement ran
+		a.setOK(i18n.T("status.canceled"))
+		return a, nil
+	}
+	t := a.newResultTab(msg.results[0])
+	if msg.label != "" {
+		t.label = tabLabel(msg.label)
+	}
+	a.tabs = append(a.tabs, t)
+	a.setOK(i18n.T("status.nav.opened"))
+	a.recordUsage(msg.results[:1])
+	a.zone = ZoneResults
+	a.focused = true
+	a.selectTab(len(a.tabs) - 1)
+	return a, nil
+}
+
 func contains(ss []string, s string) bool {
 	for _, x := range ss {
 		if x == s {
@@ -601,6 +475,24 @@ func contains(ss []string, s string) bool {
 
 func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
+
+	// ----- an operation is running: esc / ctrl+c cancel it (a second ctrl+c
+	// quits), the other keys wait — the connection runs one statement at a time
+	if a.busy {
+		switch key {
+		case "ctrl+c", "esc":
+			if a.cancel != nil && !a.canceling {
+				a.canceling = true
+				a.cancel()
+				a.setOK(i18n.T("status.canceling"))
+				return a, nil
+			}
+			if key == "ctrl+c" {
+				return a.quit()
+			}
+		}
+		return a, nil
+	}
 
 	if key == "ctrl+c" {
 		return a.quit()
@@ -614,6 +506,29 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "n", "N", "esc", "q":
 			a.confirmQuit = false
 		}
+		return a, nil
+	}
+
+	// ----- destructive statement confirmation: only y runs it
+	if a.confirmSQL != "" {
+		sql := a.confirmSQL
+		a.confirmSQL, a.confirmWhy = "", nil
+		if key == "y" || key == "Y" {
+			return a.start(sql)
+		}
+		a.setOK(i18n.T("status.notrun"))
+		return a, nil
+	}
+
+	// ----- row delete confirmation: only y deletes
+	if a.confirmDel != nil {
+		d := a.confirmDel
+		a.confirmDel = nil
+		if key == "y" || key == "Y" {
+			a.setOK(i18n.T("status.row.deleting"))
+			return a, deleteRowCmd(a.begin(), a.client, d)
+		}
+		a.setOK(i18n.T("status.notrun"))
 		return a, nil
 	}
 
@@ -632,8 +547,11 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return a, a.connTestCmd(res)
 			}
 			a.form = nil
-			if a.client == nil && a.modal == nil {
-				a.openConnModal()
+			switch {
+			case a.nav != nil: // opened from the navigator: back to it
+				a.navSelect("")
+			case a.client == nil && a.modal == nil && len(a.cfg.Connections) > 0:
+				return a, a.openNavigator(lvlConn, "")
 			}
 		}
 		return a, nil
@@ -647,10 +565,23 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 
+	// ----- navigator (space)
+	if a.nav != nil {
+		return a.navKey(msg)
+	}
+
 	// ----- global keys
 	switch key {
 	case "ctrl+e", "f5":
+		// in visual mode, the selection is what runs
+		if a.focused && a.zone == ZoneEditor {
+			if sel, ok := a.ed.Selection(); ok {
+				return a.execute(sel)
+			}
+		}
 		return a.runQuery()
+	case "ctrl+x", "f6":
+		return a.runCurrent()
 	case "ctrl+p":
 		// with the completion popup open, ctrl+p cycles the suggestions
 		compNav := a.focused && a.zone == ZoneEditor && a.ed.CompletionActive()
@@ -682,7 +613,9 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// ----- header: never takes the focus. It has no vertical action, so h/l
-	// pick connection / database / schema right away and ↵ opens the picker.
+	// pick connection / database / schema right away and ↵ opens the
+	// navigator on that level. space opens it too, as in window-selection
+	// mode.
 	if a.zone == ZoneHeader {
 		switch key {
 		case "j", "down", "2":
@@ -695,8 +628,10 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.confirmQuit = true
 		case "Q":
 			return a.quit()
+		case " ", "space":
+			return a, a.openNavigator(lvlTable, "")
 		default:
-			a.handleHeaderKey(key)
+			return a, a.handleHeaderKey(key)
 		}
 		return a, nil
 	}
@@ -704,8 +639,10 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// ----- window-selection mode: hjkl move, enter focuses
 	if !a.focused {
 		switch key {
-		case "enter", "i", " ", "space":
+		case "enter", "i":
 			a.setFocused(true)
+		case " ", "space":
+			return a, a.openNavigator(lvlTable, "")
 		case "j", "l", "down", "right":
 			if a.zone < ZoneResults {
 				a.setZone(a.zone + 1)
@@ -728,6 +665,11 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a.quit()
 		}
 		return a, nil
+	}
+
+	// ----- focused zone: space opens the navigator when nothing is pending
+	if isSpace(key) && a.canOpenNavigator() {
+		return a, a.openNavigator(lvlTable, "")
 	}
 
 	// ----- focused zone: esc (in normal mode) returns to window selection
@@ -793,6 +735,12 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if act := a.res.TakeRowAction(); act != RowNone {
 			return a.applyRowAction(act)
 		}
+		if f := a.res.TakeExport(); f != "" {
+			a.exportResults(f)
+		}
+		if dir := a.res.TakeNav(); dir != 0 {
+			return a.navigate(dir)
+		}
 	}
 	return a, nil
 }
@@ -800,7 +748,7 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // resIdle reports whether the results zone is in plain normal mode (no
 // pending keys, no search prompt, no cell editor).
 func (a *App) resIdle() bool {
-	return a.res.PendingKeys() == "" && !a.res.Editing()
+	return a.res.PendingKeys() == "" && !a.res.Editing() && !a.res.Detail()
 }
 
 func (a *App) setZone(z Zone) {
@@ -822,104 +770,7 @@ func (a *App) setFocused(b bool) {
 	a.layout()
 }
 
-// ------------------------------------------------------------ cell edit
-
-// canEditFunc maps the db reasons for a non-editable column to messages.
-func canEditFunc(res *db.Result) func(col int) error {
-	return func(col int) error {
-		if res == nil {
-			return errors.New(i18n.T("status.error.cell.computed"))
-		}
-		_, err := res.EditTarget(col)
-		switch {
-		case err == nil:
-			return nil
-		case errors.Is(err, db.ErrNotATable):
-			return errors.New(i18n.T("status.error.cell.notatable"))
-		case errors.Is(err, db.ErrNoPrimaryKey):
-			return errors.New(i18n.T("status.error.cell.nopk"))
-		case errors.Is(err, db.ErrKeyNotInRows):
-			return errors.New(i18n.T("status.error.cell.pkmissing"))
-		default:
-			return errors.New(i18n.T("status.error.cell.computed"))
-		}
-	}
-}
-
-// applyCellEdit turns a committed cell edition into an UPDATE on the table
-// the column comes from.
-func (a *App) applyCellEdit(e *CellEdit) (tea.Model, tea.Cmd) {
-	if a.curTab >= len(a.tabs) || a.tabs[a.curTab].res != a.res || a.tabs[a.curTab].result == nil {
-		a.setErr(i18n.T("status.error.cell.computed"))
-		return a, nil
-	}
-	tab := a.tabs[a.curTab]
-	if a.client == nil || tab.connName != a.connName || tab.database != a.database {
-		a.setErr(i18n.T("status.error.cell.otherdb"))
-		return a, nil
-	}
-	if e.Value == a.res.cell(e.Row, e.Col) {
-		return a, nil // nothing changed
-	}
-	target, err := tab.result.EditTarget(e.Col)
-	if err != nil {
-		a.setErr(canEditFunc(tab.result)(e.Col).Error())
-		return a, nil
-	}
-	keyVals := make([]string, len(target.Key))
-	for i, k := range target.Key {
-		keyVals[i] = a.res.cell(e.Row, k.Col)
-	}
-	a.busy = true
-	a.setOK(i18n.T("status.cell.updating"))
-	return a, updateCellCmd(a.client, tab, target, keyVals, e.Col, e.Value)
-}
-
-// applyRowAction opens a draft row (new / duplicate) in the table the current
-// column comes from, or inserts the draft.
-func (a *App) applyRowAction(act RowAction) (tea.Model, tea.Cmd) {
-	if a.curTab >= len(a.tabs) || a.tabs[a.curTab].res != a.res || a.tabs[a.curTab].result == nil {
-		a.setErr(i18n.T("status.error.cell.computed"))
-		return a, nil
-	}
-	tab := a.tabs[a.curTab]
-	if a.client == nil || tab.connName != a.connName || tab.database != a.database {
-		a.setErr(i18n.T("status.error.cell.otherdb"))
-		return a, nil
-	}
-	if act == RowCommit {
-		a.busy = true
-		a.setOK(i18n.T("status.row.inserting"))
-		return a, insertRowCmd(a.client, tab, tab.insert, a.res.DraftValues())
-	}
-	target, err := tab.result.InsertTarget(a.res.CurCol())
-	if err != nil {
-		if errors.Is(err, db.ErrNotATable) {
-			a.setErr(i18n.T("status.error.cell.notatable"))
-		} else {
-			a.setErr(i18n.T("status.error.cell.computed"))
-		}
-		return a, nil
-	}
-	editable := map[int]bool{}
-	values := map[int]string{}
-	for _, c := range target.Cols {
-		if c.Generated {
-			continue
-		}
-		editable[c.Col] = true
-		// a copy keeps everything but the primary key (left to its default)
-		if act == RowDuplicate && !c.PK {
-			values[c.Col] = a.res.cell(a.res.CurRow(), c.Col)
-		}
-	}
-	tab.insert = target
-	a.res.StartDraft(editable, values)
-	a.setOK(fmt.Sprintf(i18n.T("status.row.draft"), target.Table))
-	return a, nil
-}
-
-func (a *App) handleHeaderKey(key string) {
+func (a *App) handleHeaderKey(key string) tea.Cmd {
 	switch key {
 	case "h", "left", "b":
 		if a.headerSel > 0 {
@@ -933,353 +784,66 @@ func (a *App) handleHeaderKey(key string) {
 		a.headerSel = 0
 	case "$":
 		a.headerSel = 2
-	case "enter", "space", " ", "i":
-		switch a.headerSel {
-		case 0:
-			a.openConnModal()
-		case 1:
-			a.openDBModal()
-		case 2:
-			a.openSchemaModal()
-		}
+	case "enter", "i": // the navigator on that level, on the current entry
+		return a.openNavigator([]navLevel{lvlConn, lvlDB, lvlSchema}[a.headerSel], "")
 	}
+	return nil
 }
 
 // ------------------------------------------------------------- run query
 
+// runQuery runs the whole editor content.
 func (a *App) runQuery() (tea.Model, tea.Cmd) {
+	return a.execute(a.ed.Value())
+}
+
+// runCurrent runs the visual selection, or else the statement under the
+// cursor.
+func (a *App) runCurrent() (tea.Model, tea.Cmd) {
+	if sel, ok := a.ed.Selection(); ok {
+		return a.execute(sel)
+	}
+	return a.execute(db.StatementAt(a.ed.Value(), a.ed.Offset()))
+}
+
+// execute runs a script on the connection. On a connection with "confirm",
+// destructive statements first ask for a confirmation.
+func (a *App) execute(sql string) (tea.Model, tea.Cmd) {
 	if a.client == nil {
 		a.setErr(i18n.T("status.error.noconn"))
 		return a, nil
 	}
-	sql := strings.TrimSpace(a.ed.Value())
+	sql = strings.TrimSpace(sql)
 	if sql == "" {
 		a.setErr(i18n.T("status.error.emptyquery"))
 		return a, nil
 	}
-	a.busy = true
-	a.setOK(i18n.T("status.executing"))
-	return a, queryCmd(a.client, a.schema, sql)
+	if c, ok := a.cfg.Get(a.connName); ok && c.Confirm {
+		var why []string
+		for _, st := range db.SplitStatements(sql) {
+			if d := db.Danger(st); d != "" {
+				why = append(why, d+" — "+tabLabel(st))
+			}
+		}
+		if len(why) > 0 {
+			a.confirmSQL, a.confirmWhy = sql, why
+			return a, nil
+		}
+	}
+	return a.start(sql)
+}
+
+// start sends a script to the server.
+func (a *App) start(sql string) (tea.Model, tea.Cmd) {
+	a.lastSQL = sql
+	a.setOK(i18n.T("status.executing.hint"))
+	a.client.MaxRows = a.cfg.RowLimit()
+	return a, queryCmd(a.begin(), a.client, a.schema, sql)
 }
 
 func (a *App) runSQL(sql string) (tea.Model, tea.Cmd) {
 	a.ed.SetValue(sql)
 	return a.runQuery()
-}
-
-// --------------------------------------------------------------- modals
-
-func (a *App) openModal(purpose, title string, items []SelectItem) {
-	m := NewSelectModal(title, items)
-	m.SetSize(a.modalWidth(), a.modalHeight())
-	a.modal = m
-	a.modalPurp = purpose
-}
-
-func (a *App) modalWidth() int  { return clampInt(a.width-20, 30, 90) }
-func (a *App) modalHeight() int { return clampInt(a.height-8, 8, 24) }
-
-func (a *App) openConnModal() {
-	// last opened first; the ones never opened keep the config order after
-	rank := func(name string) int {
-		for i, n := range a.recent {
-			if n == name {
-				return i
-			}
-		}
-		return len(a.recent)
-	}
-	conns := append([]config.Connection(nil), a.cfg.Connections...)
-	sort.SliceStable(conns, func(i, j int) bool { return rank(conns[i].Name) < rank(conns[j].Name) })
-
-	items := make([]SelectItem, len(conns))
-	for i, c := range conns {
-		items[i] = SelectItem{
-			Label: c.Name,
-			Desc:  fmt.Sprintf("%s@%s:%d", c.User, c.Host, defaultPort(c.Port)),
-			Value: c.Name,
-		}
-	}
-	a.openModal(purpConn, i18n.T("modal.connections"), items)
-	a.modal.Actions = map[string]string{"e": i18n.T("modal.actions.edit"), "n": i18n.T("modal.actions.new"), "x": i18n.T("modal.actions.delete")}
-}
-
-func (a *App) openDBModal() {
-	if a.client == nil {
-		a.setErr(i18n.T("status.error.connectfirst"))
-		return
-	}
-	items := make([]SelectItem, len(a.databases))
-	for i, d := range a.databases {
-		items[i] = SelectItem{Label: d, Value: d}
-	}
-	a.openModal(purpDB, i18n.T("modal.databases"), items)
-}
-
-func (a *App) openSchemaModal() {
-	if a.client == nil {
-		a.setErr(i18n.T("status.error.connectfirst"))
-		return
-	}
-	items := make([]SelectItem, len(a.schemas))
-	for i, s := range a.schemas {
-		items[i] = SelectItem{Label: s, Value: s}
-	}
-	a.openModal(purpSchema, i18n.T("modal.schemas"), items)
-}
-
-func (a *App) openHistoryModal() {
-	items := make([]SelectItem, 0, len(a.hist.Entries))
-	for _, e := range a.hist.Entries {
-		label := strings.Join(strings.Fields(e.Query), " ")
-		items = append(items, SelectItem{
-			Label: label,
-			Desc:  e.Connection + "/" + e.Database,
-			Value: e.Query,
-		})
-	}
-	a.openModal(purpHistory, i18n.T("modal.history"), items)
-}
-
-func (a *App) openLanguageModal() {
-	items := []SelectItem{
-		{Label: i18n.T("language.english"), Desc: "English", Value: "en"},
-		{Label: i18n.T("language.french"), Desc: "Français", Value: "fr"},
-	}
-	a.openModal(purpLanguage, i18n.T("language.select"), items)
-}
-
-func (a *App) openQuickActions() {
-	items := []SelectItem{
-		{Label: i18n.T("quickaction.tablesearch"), Desc: i18n.T("quickaction.tablesearch.desc"), Value: "table:select"},
-		{Label: i18n.T("quickaction.columns"), Desc: i18n.T("quickaction.columns.desc"), Value: "table:columns"},
-		{Label: i18n.T("quickaction.count"), Desc: i18n.T("quickaction.count.desc"), Value: "table:count"},
-		{Label: i18n.T("quickaction.indexes"), Desc: i18n.T("quickaction.indexes.desc"), Value: "table:indexes"},
-		{Label: i18n.T("quickaction.listtables"), Desc: fmt.Sprintf(i18n.T("quickaction.listtables.desc"), a.schema), Value: "sql:tables"},
-		{Label: i18n.T("quickaction.sizes"), Desc: i18n.T("quickaction.sizes.desc"), Value: "sql:sizes"},
-		{Label: i18n.T("quickaction.activity"), Desc: i18n.T("quickaction.activity.desc"), Value: "sql:activity"},
-		{Label: i18n.T("quickaction.slow"), Desc: i18n.T("quickaction.slow.desc"), Value: "sql:slow"},
-		{Label: i18n.T("quickaction.language"), Desc: i18n.T("quickaction.language.desc"), Value: "language"},
-		{Label: i18n.T("quickaction.configlocation"), Desc: fmt.Sprintf(i18n.T("quickaction.configlocation.desc"), configPathHint()), Value: "config:location"},
-		{Label: i18n.T("quickaction.editconfig"), Desc: i18n.T("quickaction.editconfig.desc"), Value: "config:edit"},
-		{Label: i18n.T("quickaction.editconns"), Desc: fmt.Sprintf(i18n.T("quickaction.editconns.desc"), configPathHint()), Value: "connections"},
-	}
-	a.openModal(purpQuick, i18n.T("modal.quickactions"), items)
-}
-
-// openConfigEditor suspends the TUI and opens the config file in $EDITOR
-// (then $VISUAL, then vi). The config is reloaded when the editor exits.
-func (a *App) openConfigEditor() (tea.Model, tea.Cmd) {
-	p, err := config.Path()
-	if err != nil {
-		a.setErr(fmt.Sprintf(i18n.T("status.error.editor"), err))
-		return a, nil
-	}
-	ed := os.Getenv("EDITOR")
-	if ed == "" {
-		ed = os.Getenv("VISUAL")
-	}
-	if ed == "" {
-		ed = "vi"
-	}
-	c := exec.Command(ed, p)
-	return a, tea.ExecProcess(c, func(err error) tea.Msg {
-		return editorFinishedMsg{err: err}
-	})
-}
-
-func configPathHint() string {
-	p, err := config.Path()
-	if err != nil {
-		return ""
-	}
-	return p
-}
-
-func (a *App) handleModalResult(res *SelectResult) (tea.Model, tea.Cmd) {
-	purpose := a.modalPurp
-	a.modal = nil
-	a.modalPurp = ""
-
-	if res.Canceled {
-		return a, nil
-	}
-
-	switch purpose {
-	case purpConn:
-		switch res.Action {
-		case "e":
-			if res.HasItem {
-				if c, ok := a.cfg.Get(res.Item.Value.(string)); ok {
-					a.form = NewConnForm(&c)
-					a.form.SetSize(a.modalWidth(), a.modalHeight())
-				}
-			}
-		case "n":
-			a.form = NewConnForm(nil)
-			a.form.SetSize(a.modalWidth(), a.modalHeight())
-		case "x":
-			if res.HasItem {
-				name := res.Item.Value.(string)
-				a.cfg.Delete(name)
-				_ = config.DeleteStoredPassword(name)
-				for i, n := range a.recent {
-					if n == name {
-						a.recent = append(a.recent[:i], a.recent[i+1:]...)
-						break
-					}
-				}
-				if err := a.cfg.Save(); err != nil {
-					a.setErr(fmt.Sprintf(i18n.T("status.error.configsave"), err.Error()))
-				} else {
-					a.setOK(fmt.Sprintf(i18n.T("status.deleted"), name))
-				}
-				a.openConnModal()
-			}
-		default:
-			if res.HasItem {
-				name := res.Item.Value.(string)
-				if c, ok := a.cfg.Get(name); ok {
-					a.busy = true
-					a.setOK(fmt.Sprintf(i18n.T("status.connecting"), name))
-					return a, connectCmd(c, "")
-				}
-			}
-		}
-
-	case purpDB:
-		if res.HasItem {
-			dbName := res.Item.Value.(string)
-			if c, ok := a.cfg.Get(a.connName); ok {
-				a.busy = true
-				a.setOK(fmt.Sprintf(i18n.T("status.connecting"), dbName))
-				return a, connectCmd(c, dbName)
-			}
-		}
-
-	case purpSchema:
-		if res.HasItem {
-			a.schema = res.Item.Value.(string)
-			a.updateBanner()
-			a.setOK(fmt.Sprintf("%s: %s", i18n.T("header.schema"), a.schema))
-			if a.client != nil {
-				return a, completionsCmd(a.client, a.schema)
-			}
-		}
-
-	case purpHistory:
-		if res.HasItem {
-			a.ed.SetValue(res.Item.Value.(string))
-			a.zone = ZoneEditor
-			a.setFocused(true)
-		}
-
-	case purpQuick:
-		if res.HasItem {
-			return a.handleQuickAction(res.Item.Value.(string))
-		}
-
-	case purpTable:
-		if res.HasItem {
-			return a.handleTablePicked(res.Item.Value.(string))
-		}
-
-	case purpLanguage:
-		if res.HasItem {
-			lang := res.Item.Value.(string)
-			i18n.SetLanguage(lang)
-			a.cfg.Language = lang
-			if err := a.cfg.Save(); err != nil {
-				a.setErr(fmt.Sprintf(i18n.T("status.error.configsave"), err.Error()))
-			} else {
-				a.setOK(i18n.T("language.changed"))
-			}
-			// If this was the first launch (no connections yet), open the connection form/modal
-			if a.client == nil && a.modal == nil && a.form == nil {
-				if len(a.cfg.Connections) == 0 {
-					a.form = NewConnForm(nil)
-				} else {
-					a.openConnModal()
-				}
-			}
-		}
-	}
-	return a, nil
-}
-
-func (a *App) handleQuickAction(action string) (tea.Model, tea.Cmd) {
-	switch action {
-	case "connections":
-		a.openConnModal()
-		return a, nil
-	case "language":
-		a.openLanguageModal()
-		return a, nil
-	case "config:location":
-		if p := configPathHint(); p != "" {
-			a.setOK(fmt.Sprintf(i18n.T("quickaction.configlocation.desc"), p))
-		}
-		return a, nil
-	case "config:edit":
-		return a.openConfigEditor()
-	}
-	if a.client == nil {
-		a.setErr(i18n.T("status.error.connectfirst"))
-		return a, nil
-	}
-	switch action {
-	case "sql:tables":
-		return a.runSQL(fmt.Sprintf(
-			`SELECT table_name, table_type
-FROM information_schema.tables
-WHERE table_schema = '%s'
-ORDER BY table_name`, a.schema))
-	case "sql:sizes":
-		return a.runSQL(fmt.Sprintf(
-			`SELECT relname AS table,
-       pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size,
-       pg_size_pretty(pg_relation_size(c.oid)) AS table_size
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = '%s' AND c.relkind = 'r'
-ORDER BY pg_total_relation_size(c.oid) DESC`, a.schema))
-	case "sql:activity":
-		return a.runSQL(
-			`SELECT pid, usename, datname, state, query_start, left(query, 80) AS query
-FROM pg_stat_activity
-WHERE state IS NOT NULL
-ORDER BY query_start`)
-	case "sql:slow":
-		return a.runSQL(
-			`SELECT pid, usename, now() - query_start AS duration, left(query, 100) AS query
-FROM pg_stat_activity
-WHERE state = 'active' AND now() - query_start > interval '5 seconds'
-ORDER BY duration DESC`)
-	default: // table:* actions need a table picker
-		if strings.HasPrefix(action, "table:") {
-			a.busy = true
-			return a, tablesCmd(a.client, a.schema, strings.TrimPrefix(action, "table:"))
-		}
-	}
-	return a, nil
-}
-
-func (a *App) handleTablePicked(table string) (tea.Model, tea.Cmd) {
-	qualified := db.QuoteIdent(a.schema) + "." + db.QuoteIdent(table)
-	switch a.tableAction {
-	case "columns":
-		return a.runSQL(db.ColumnsQuery(a.schema, table))
-	case "count":
-		return a.runSQL("SELECT count(*) FROM " + qualified)
-	case "indexes":
-		return a.runSQL(fmt.Sprintf(
-			`SELECT indexname, indexdef
-FROM pg_indexes
-WHERE schemaname = '%s' AND tablename = '%s'
-ORDER BY indexname`, a.schema, table))
-	default: // select
-		return a.runSQL("SELECT *\nFROM " + qualified + "\nLIMIT 100")
-	}
 }
 
 // ---------------------------------------------------------------- status
@@ -1294,4 +858,43 @@ func (a *App) updateBanner() {
 		return
 	}
 	a.ed.SetBanner(fmt.Sprintf(i18n.T("editor.banner"), a.schema))
+}
+
+// recordUsage counts a use of every table of the current schema named by
+// the successful statements of a run, then saves the usage store once.
+// Names are checked against the schema cache: nothing is recorded before
+// it is loaded.
+func (a *App) recordUsage(results []stmtResult) {
+	if a.usage == nil || a.schemaInfo == nil || a.schemaInfo.Schema != a.schema {
+		return
+	}
+	keep := func(ref db.TableRef) (string, bool) {
+		if ref.Schema != "" && ref.Schema != a.schema {
+			return "", false
+		}
+		return a.schemaInfo.Table(ref.Name)
+	}
+	now := time.Now()
+	n := 0
+	for _, r := range results {
+		if r.err == nil {
+			n += a.usage.HitStatement(a.usageKey(), r.sql, now, keep)
+		}
+	}
+	if n > 0 {
+		if err := a.usage.Save(); err != nil {
+			log.Printf("usage: %v", err)
+		}
+	}
+}
+
+// ranDDL reports whether a successful statement of a run may have changed
+// the schema (CREATE, ALTER, DROP).
+func ranDDL(results []stmtResult) bool {
+	for _, r := range results {
+		if r.err == nil && db.IsDDL(r.sql) {
+			return true
+		}
+	}
+	return false
 }

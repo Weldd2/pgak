@@ -139,8 +139,7 @@ func (e *Editor) visualOp(op string, forceLines bool, times int) {
 // with P the register is left alone, so the same text can be pasted again
 // (vim behaviour).
 func (e *Editor) visualPaste(yankReplaced bool) {
-	e.syncReg()
-	saved := e.reg
+	saved := e.pasteSource()
 	linewise := e.mode == VisualLine
 	a, b, _ := e.selRange()
 	e.leaveVisual()

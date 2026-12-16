@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 func key(e *Editor, keys ...string) {
@@ -531,5 +532,393 @@ func TestFindCancelEsc(t *testing.T) {
 	}
 	if e.PendingKeys() != "" {
 		t.Fatalf("pending=%q", e.PendingKeys())
+	}
+}
+
+// After "table." or "alias." only the columns of that table are proposed,
+// without waiting for a prefix.
+func TestCompletionQualifiedColumns(t *testing.T) {
+	e := newCompEditor()
+	e.SetTableColumns(map[string][]string{
+		"users":  {"id", "email"},
+		"Orders": {"id", "user_id", "total"},
+	})
+	key(e, "i")
+	typeText(e, "select users.")
+	if !e.CompletionActive() || len(e.compItems) != 2 || e.compItems[1] != "email" {
+		t.Fatalf("table.: active=%v items=%v", e.CompletionActive(), e.compItems)
+	}
+	typeText(e, "e")
+	key(e, "tab")
+	if e.Value() != "select users.email" {
+		t.Fatalf("accept: %q", e.Value())
+	}
+	// alias declared later in the buffer, with and without AS
+	e.SetValue("select  from orders as o join users u on u.id = o.user_id")
+	key(e, "0", "f", " ", "a")
+	typeText(e, "o.")
+	if !e.CompletionActive() || len(e.compItems) != 3 {
+		t.Fatalf("alias AS: items=%v", e.compItems)
+	}
+	typeText(e, "t")
+	key(e, "tab")
+	typeText(e, ", u.")
+	if !e.CompletionActive() || len(e.compItems) != 2 {
+		t.Fatalf("alias: items=%v", e.compItems)
+	}
+	key(e, "esc", "esc")
+	// unknown qualifier: nothing forced open
+	e.SetValue("")
+	key(e, "i")
+	typeText(e, "public.")
+	if e.CompletionActive() {
+		t.Fatalf("unknown qualifier opened the popup: %v", e.compItems)
+	}
+}
+
+// Named registers, as in vim with clipboard=unnamed: "a keeps its text for
+// itself, "A appends, "0 holds the last yank, "_ discards.
+func TestNamedRegisters(t *testing.T) {
+	e := New()
+	e.SetSize(60, 10)
+	e.SetValue("one\ntwo\nthree")
+	key(e, `"`, "a", "y", "y") // "ayy
+	if e.PendingKeys() != "" {
+		t.Fatalf("pending after \"ayy: %q", e.PendingKeys())
+	}
+	key(e, "j", "y", "y") // unnamed + "0 = two
+	key(e, "j", "d", "d") // unnamed = three, "0 still two
+	if e.Value() != "one\ntwo" {
+		t.Fatalf("dd: %q", e.Value())
+	}
+	key(e, `"`, "a", "p")
+	if e.Value() != "one\ntwo\none" {
+		t.Fatalf("\"ap: %q", e.Value())
+	}
+	key(e, `"`, "0", "p")
+	if e.Value() != "one\ntwo\none\ntwo" {
+		t.Fatalf("\"0p: %q", e.Value())
+	}
+	key(e, "p") // unnamed: the deleted line
+	if e.Value() != "one\ntwo\none\ntwo\nthree" {
+		t.Fatalf("p: %q", e.Value())
+	}
+	// "_dd: nothing is remembered
+	key(e, "g", "g", `"`, "_", "d", "d", "G", "p")
+	if e.Value() != "two\none\ntwo\nthree\nthree" {
+		t.Fatalf("\"_dd then p: %q", e.Value())
+	}
+	// "A appends (charwise + charwise)
+	e.SetValue("foo bar")
+	key(e, `"`, "b", "y", "w", "w", `"`, "B", "y", "w", "$", `"`, "b", "p")
+	if e.Value() != "foo barfoo bar" {
+		t.Fatalf("\"B append: %q", e.Value())
+	}
+	// counts on either side of the register, and visual mode
+	e.SetValue("a\nb\nc\nd")
+	key(e, `"`, "c", "2", "y", "y", "G", `"`, "c", "p")
+	if e.Value() != "a\nb\nc\nd\na\nb" {
+		t.Fatalf("\"c2yy: %q", e.Value())
+	}
+	e.SetValue("hello world")
+	key(e, "v", "e", `"`, "d", "y", "$", `"`, "d", "p")
+	if e.Value() != "hello worldhello" {
+		t.Fatalf("visual \"dy: %q", e.Value())
+	}
+	// the register only applies to the next command
+	e.SetValue("x\ny")
+	key(e, "y", "y", `"`, "q", "j", "p")
+	if e.Value() != "x\ny\nx" {
+		t.Fatalf("register kept after a motion: %q", e.Value())
+	}
+	// text objects still see " as a quote
+	e.SetValue(`say "hi there" now`)
+	key(e, "f", "h", "d", "i", `"`)
+	if e.Value() != `say "" now` {
+		t.Fatalf("di\": %q", e.Value())
+	}
+}
+
+func TestNamedRegisterDotRepeat(t *testing.T) {
+	e := New()
+	e.SetSize(60, 10)
+	e.SetValue("a\nb\nc")
+	key(e, `"`, "z", "d", "d", ".")
+	if e.Value() != "c" {
+		t.Fatalf("dot: %q", e.Value())
+	}
+	key(e, `"`, "z", "p") // the repeat wrote to "z again
+	if e.Value() != "c\nb" {
+		t.Fatalf("\"zp: %q", e.Value())
+	}
+}
+
+func TestOffsetAndSelection(t *testing.T) {
+	e := New()
+	e.SetSize(60, 10)
+	e.SetValue("select 1;\nselect 2")
+	key(e, "j", "w")
+	if e.Offset() != 17 {
+		t.Fatalf("offset=%d", e.Offset())
+	}
+	if _, ok := e.Selection(); ok {
+		t.Fatal("selection outside visual mode")
+	}
+	key(e, "v", "b")
+	if s, ok := e.Selection(); !ok || s != "select 2" {
+		t.Fatalf("visual: %q", s)
+	}
+	key(e, "esc", "V", "k")
+	if s, _ := e.Selection(); s != "select 1;\nselect 2" {
+		t.Fatalf("visual line: %q", s)
+	}
+}
+
+// fakeSource answers like the host source, by looking at the text before
+// the cursor: after "from " tables only (empty prefix allowed), after
+// "on " a join condition first (empty prefix allowed), after "where "
+// columns then the flat list, elsewhere no opinion.
+func fakeSource(calls *int) CompletionSource {
+	flat := []string{"users", "user_roles", "SELECT", "FROM", "WHERE"}
+	return func(buf string, off int) ([]string, bool, bool) {
+		if calls != nil {
+			*calls++
+		}
+		before := strings.ToLower(string([]rune(buf)[:off]))
+		before = strings.TrimRight(before, "abcdefghijklmnopqrstuvwxyz_")
+		switch {
+		case strings.HasSuffix(before, "from "):
+			return []string{"orders", "users", "user_roles"}, true, true
+		case strings.HasSuffix(before, "on "):
+			return append([]string{"o.user_id = u.id", "id", "user_id"}, flat...), true, true
+		case strings.HasSuffix(before, "where "):
+			return append([]string{"id", "user_id"}, flat...), false, true
+		}
+		return nil, false, false
+	}
+}
+
+func newSourceEditor() *Editor {
+	e := newCompEditor()
+	e.SetCompletionSource(fakeSource(nil))
+	return e
+}
+
+// A space where the source allows an empty prefix opens the popup with
+// nothing selected: enter breaks the line, no table is inserted.
+func TestCompletionSourceEmptyPrefixNoPreselection(t *testing.T) {
+	e := newSourceEditor()
+	e.SetFocused(true)
+	key(e, "i")
+	typeText(e, "select * from")
+	if e.CompletionActive() && e.compSel >= 0 {
+		t.Fatalf("keyword popup: %v sel=%d", e.compItems, e.compSel)
+	}
+	if e.CompletionActive() {
+		key(e, "esc") // close a keyword popup, stay in insert
+	}
+	key(e, "space")
+	if !e.CompletionActive() || len(e.compItems) != 3 || e.compItems[0] != "orders" {
+		t.Fatalf("space after from: active=%v items=%v", e.CompletionActive(), e.compItems)
+	}
+	if e.compSel != -1 {
+		t.Fatalf("nothing must be preselected, sel=%d", e.compSel)
+	}
+	// rendered without a highlighted row (the selection style is made
+	// visible without colors)
+	e.popupSelStyle = lipgloss.NewStyle().Transform(func(s string) string { return "[" + s + "]" })
+	if v := e.View(); !strings.Contains(v, "orders") || strings.Contains(v, "[") {
+		t.Fatalf("popup render:\n%s", v)
+	}
+	e.compSel = 0
+	if v := e.View(); !strings.Contains(v, "[ orders") {
+		t.Fatalf("popup render with a selection:\n%s", v)
+	}
+	e.compSel = -1
+	key(e, "enter")
+	if e.Value() != "select * from \n" || e.CompletionActive() {
+		t.Fatalf("enter: %q active=%v", e.Value(), e.CompletionActive())
+	}
+	if e.Mode() != Insert {
+		t.Fatal("enter keeps insert mode")
+	}
+}
+
+// tab accepts the first item; ctrl+n / down select the first item, then
+// move; ctrl+p / up select the last one.
+func TestCompletionSourceExplicitChoice(t *testing.T) {
+	for _, tc := range []struct {
+		keys []string
+		want string
+	}{
+		{[]string{"tab"}, "from orders"},
+		{[]string{"ctrl+n", "enter"}, "from orders"},
+		{[]string{"down", "down", "enter"}, "from users"},
+		{[]string{"ctrl+n", "tab"}, "from orders"},
+		{[]string{"ctrl+p", "enter"}, "from user_roles"},
+		{[]string{"up", "up", "tab"}, "from users"},
+	} {
+		e := newSourceEditor()
+		key(e, "i")
+		typeText(e, "from ")
+		if !e.CompletionActive() || e.compSel != -1 {
+			t.Fatalf("%v: active=%v sel=%d", tc.keys, e.CompletionActive(), e.compSel)
+		}
+		key(e, tc.keys...)
+		if e.Value() != tc.want || e.CompletionActive() {
+			t.Errorf("%v: got %q active=%v", tc.keys, e.Value(), e.CompletionActive())
+		}
+	}
+}
+
+// Typing after an empty-prefix open filters and preselects; backspacing
+// back to the empty prefix keeps the popup open with nothing selected.
+func TestCompletionSourceTypeThenBackspace(t *testing.T) {
+	e := newSourceEditor()
+	key(e, "i")
+	typeText(e, "from u")
+	if !e.CompletionActive() || len(e.compItems) != 2 || e.compSel != 0 {
+		t.Fatalf("typed u: items=%v sel=%d", e.compItems, e.compSel)
+	}
+	key(e, "backspace")
+	if !e.CompletionActive() || len(e.compItems) != 3 || e.compSel != -1 {
+		t.Fatalf("back to empty: active=%v items=%v sel=%d", e.CompletionActive(), e.compItems, e.compSel)
+	}
+	key(e, "backspace") // "from": the source has no opinion, the flat list needs a prefix
+	if e.CompletionActive() {
+		t.Fatalf("past the space: items=%v", e.compItems)
+	}
+	typeText(e, " us")
+	key(e, "enter") // a prefix is typed: enter accepts the preselected item
+	if e.Value() != "from users" {
+		t.Fatalf("enter with a prefix: %q", e.Value())
+	}
+	// a space typed with a prefix accepts nothing
+	e.SetValue("")
+	key(e, "i")
+	typeText(e, "from use")
+	key(e, "space")
+	if e.Value() != "from use " {
+		t.Fatalf("space: %q", e.Value())
+	}
+}
+
+// ctrl+n opens the popup at an empty prefix where the source allows it, the
+// first item selected (an explicit request).
+func TestCompletionSourceCtrlNEmptyPrefix(t *testing.T) {
+	e := newSourceEditor()
+	key(e, "i")
+	typeText(e, "from ")
+	key(e, "esc")
+	if e.CompletionActive() {
+		t.Fatal("esc closes the popup")
+	}
+	key(e, "ctrl+n")
+	if !e.CompletionActive() || e.compSel != 0 {
+		t.Fatalf("ctrl+n: active=%v sel=%d", e.CompletionActive(), e.compSel)
+	}
+	key(e, "enter")
+	if e.Value() != "from orders" {
+		t.Fatalf("got %q", e.Value())
+	}
+	// where the source needs a prefix, ctrl+n with nothing typed opens nothing
+	e.SetValue("")
+	key(e, "i")
+	typeText(e, "where ")
+	key(e, "ctrl+n")
+	if e.CompletionActive() {
+		t.Fatalf("where + ctrl+n: %v", e.compItems)
+	}
+}
+
+// Source candidates are filtered by prefix like the flat list (order kept,
+// exact match skipped, duplicates of the appended flat list dropped), and
+// the flat list appended by the source keeps keywords completing.
+func TestCompletionSourceFilter(t *testing.T) {
+	e := newSourceEditor()
+	key(e, "i")
+	typeText(e, "where us")
+	want := []string{"user_id", "users", "user_roles"}
+	if strings.Join(e.compItems, ",") != strings.Join(want, ",") {
+		t.Fatalf("items=%v", e.compItems)
+	}
+	key(e, "esc", "esc", "c", "c")
+	typeText(e, "where wh")
+	if len(e.compItems) != 1 || e.compItems[0] != "WHERE" {
+		t.Fatalf("keyword fallback: %v", e.compItems)
+	}
+	key(e, "tab")
+	if e.Value() != "where where" {
+		t.Fatalf("got %q", e.Value())
+	}
+}
+
+// ok false keeps the flat list; the table./alias. qualifier path wins over
+// the source.
+func TestCompletionSourceFallbackAndQualifier(t *testing.T) {
+	calls := 0
+	e := newCompEditor()
+	e.SetCompletionSource(fakeSource(&calls))
+	e.SetTableColumns(map[string][]string{"users": {"id", "email"}})
+	key(e, "i")
+	typeText(e, "sel")
+	if !e.CompletionActive() || e.compItems[0] != "SELECT" || e.compSel != 0 {
+		t.Fatalf("flat: %v sel=%d", e.compItems, e.compSel)
+	}
+	if calls == 0 {
+		t.Fatal("the source should have been asked")
+	}
+	key(e, "esc", "esc", "c", "c")
+	typeText(e, "from users.")
+	if !e.CompletionActive() || strings.Join(e.compItems, ",") != "id,email" || e.compSel != 0 {
+		t.Fatalf("qualifier: %v sel=%d", e.compItems, e.compSel)
+	}
+}
+
+// Dotted / multi-word candidates replace just the typed prefix.
+func TestCompletionSourceJoinCondition(t *testing.T) {
+	e := newSourceEditor()
+	key(e, "i")
+	typeText(e, "join orders o on ")
+	if !e.CompletionActive() || e.compItems[0] != "o.user_id = u.id" || e.compSel != -1 {
+		t.Fatalf("on: %v sel=%d", e.compItems, e.compSel)
+	}
+	key(e, "tab")
+	if e.Value() != "join orders o on o.user_id = u.id" {
+		t.Fatalf("empty prefix: %q", e.Value())
+	}
+	e.SetValue("")
+	key(e, "i")
+	typeText(e, "join orders o on o")
+	if !e.CompletionActive() || e.compItems[0] != "o.user_id = u.id" || e.compSel != 0 {
+		t.Fatalf("prefix o: %v sel=%d", e.compItems, e.compSel)
+	}
+	key(e, "enter")
+	if e.Value() != "join orders o on o.user_id = u.id" {
+		t.Fatalf("prefix o: %q", e.Value())
+	}
+}
+
+// A quoted candidate matches the name inside its quotes and replaces an
+// opening quote already typed.
+func TestCompletionQuotedCandidate(t *testing.T) {
+	e := New()
+	e.SetSize(60, 10)
+	e.SetCompletions([]string{`"Order Items"`, "orders"})
+	key(e, "i")
+	typeText(e, "or")
+	if strings.Join(e.compItems, ",") != `"Order Items",orders` {
+		t.Fatalf("items=%v", e.compItems)
+	}
+	key(e, "tab")
+	if e.Value() != `"Order Items"` {
+		t.Fatalf("got %q", e.Value())
+	}
+	e.SetValue("")
+	key(e, "i")
+	typeText(e, `"Or`)
+	key(e, "tab")
+	if e.Value() != `"Order Items"` {
+		t.Fatalf("typed quote: %q", e.Value())
 	}
 }

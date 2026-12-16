@@ -33,3 +33,11 @@ func TestPasswordKeychainThenEnv(t *testing.T) {
 		t.Fatalf("after delete: got %q", got)
 	}
 }
+
+func TestRowLimit(t *testing.T) {
+	for in, want := range map[int]int{0: DefaultMaxRows, -1: 0, 250: 250} {
+		if got := (&Config{MaxRows: in}).RowLimit(); got != want {
+			t.Errorf("RowLimit(%d) = %d, want %d", in, got, want)
+		}
+	}
+}

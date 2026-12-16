@@ -64,11 +64,16 @@ func (r *Result) InsertTarget(col int) (InsertTarget, error) {
 // server.
 func (c *Client) InsertRow(ctx context.Context, t InsertTarget, values map[int]string) (map[int]string, error) {
 	sql, args := insertRowSQL(t, values)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	if err := c.ensure(ctx); err != nil {
+		return nil, err
+	}
 	rows, err := c.conn.Query(ctx, sql, append([]any{textFormat}, args...)...)
 	if err != nil {
-		return nil, err
+		return nil, c.lost(err)
 	}
 	defer rows.Close()
 	if !rows.Next() {

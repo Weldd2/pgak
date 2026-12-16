@@ -24,6 +24,7 @@ const (
 	RowNew                 // o: open an empty draft row
 	RowDuplicate           // p: open a draft row copied from the current one
 	RowCommit              // ctrl+s: insert the draft row
+	RowDelete              // dd: delete the current row (after confirmation)
 )
 
 // TakeRowAction returns the request raised by the last key (RowNone if none).

@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -15,7 +16,23 @@ import (
 	"github.com/Weldd2/pgak/internal/history"
 	"github.com/Weldd2/pgak/internal/i18n"
 	"github.com/Weldd2/pgak/internal/ui"
+	tableusage "github.com/Weldd2/pgak/internal/usage"
 )
+
+// version is set at release time (-ldflags "-X main.version=v1.2.3").
+var version = ""
+
+// buildVersion is the release version, else the module version recorded by
+// "go install …@version", else "dev".
+func buildVersion() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
 
 func usage() {
 	// Load config to determine language for help text
@@ -37,6 +54,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.options"))
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.option.connection"))
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.option.connection2"))
+	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.option.version"))
 	fmt.Fprintf(os.Stderr, "%s\n\n", i18n.T("help.option.help"))
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.files"))
 	fmt.Fprintf(os.Stderr, i18n.T("help.file.config")+"\n", cfgPath)
@@ -47,8 +65,10 @@ func usage() {
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.nav"))
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.esc"))
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.exec"))
+	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.execcur"))
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.history"))
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.actions"))
+	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.navigator"))
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.config"))
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.help"))
 	fmt.Fprintf(os.Stderr, "%s\n\n", i18n.T("help.inapp.quit"))
@@ -68,16 +88,25 @@ func setupLog() func() {
 	}
 	log.SetOutput(f)
 	log.SetFlags(log.LstdFlags)
-	log.Printf("--- pgak démarré ---")
+	log.Printf("--- pgak %s started ---", buildVersion())
 	return func() { _ = f.Close() }
 }
 
 func main() {
 	var connName string
-	flag.StringVar(&connName, "connexion", "", "connexion enregistrée à utiliser au lancement")
-	flag.StringVar(&connName, "c", "", "alias de --connexion")
+	var showVersion bool
+	flag.StringVar(&connName, "connection", "", "saved connection to open at launch")
+	flag.StringVar(&connName, "c", "", "alias of --connection")
+	flag.StringVar(&connName, "connexion", "", "alias of --connection (former name)")
+	flag.BoolVar(&showVersion, "version", false, "print the version")
+	flag.BoolVar(&showVersion, "v", false, "alias of --version")
 	flag.Usage = usage
 	flag.Parse()
+
+	if showVersion {
+		fmt.Println("pgak", buildVersion())
+		return
+	}
 
 	closeLog := setupLog()
 	defer closeLog()
@@ -117,7 +146,18 @@ func main() {
 		hist = &history.History{}
 	}
 
+	// table usage (favorites); the first launch seeds it from the history
+	uses, err := tableusage.Load()
+	if err != nil {
+		uses = tableusage.New()
+	}
+	if uses.Missing() {
+		uses.SeedFromHistory(hist.Entries)
+		_ = uses.Save()
+	}
+
 	app := ui.NewApp(cfg, hist)
+	app.SetUsage(uses)
 	if connName != "" {
 		app.SetInitialConnection(connName)
 	}

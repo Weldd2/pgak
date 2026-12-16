@@ -69,6 +69,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.history"))
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.actions"))
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.navigator"))
+	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.queries"))
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.config"))
 	fmt.Fprintf(os.Stderr, "%s\n", i18n.T("help.inapp.help"))
 	fmt.Fprintf(os.Stderr, "%s\n\n", i18n.T("help.inapp.quit"))

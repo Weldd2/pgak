@@ -74,7 +74,7 @@ func (a *App) zoneHeights() (int, int, int) {
 
 // borderStyleFor returns border + title styles depending on selection/focus.
 func (a *App) borderStyleFor(z Zone) (lipgloss.Style, lipgloss.Style) {
-	if a.zone == z {
+	if a.zone == z && !a.sideFocus {
 		c := colAccent // selected in window-selection mode
 		if a.focused || z == ZoneHeader {
 			c = zoneColor(z) // focused (the header is active as soon as selected)
@@ -90,20 +90,23 @@ func (a *App) layout() {
 		return
 	}
 	_, edH, resH := a.zoneHeights()
-	innerW := maxInt(10, a.width-4)
+	innerW := maxInt(10, a.mainWidth()-4)
 	a.ed.SetSize(innerW, edH-2)
 	resInner := resH - 2
 	if a.showTabBar() {
 		resInner-- // one line for the tab bar
 	}
 	a.res.SetSize(innerW, maxInt(1, resInner))
-	a.ed.SetFocused(a.focused && a.zone == ZoneEditor)
-	a.res.SetFocused(a.focused && a.zone == ZoneResults)
+	a.ed.SetFocused(a.focused && a.zone == ZoneEditor && !a.sideFocus)
+	a.res.SetFocused(a.focused && a.zone == ZoneResults && !a.sideFocus)
 	if a.modal != nil {
 		a.modal.SetSize(a.modalWidth(), a.modalHeight())
 	}
 	if a.form != nil {
 		a.form.SetSize(a.modalWidth(), a.modalHeight())
+	}
+	if a.qform != nil {
+		a.qform.SetSize(a.qformWidth(), a.qformHeight())
 	}
 }
 
@@ -128,8 +131,8 @@ var connColors = map[string]lipgloss.Color{
 const connColorNames = "red, orange, yellow, green, blue, purple"
 
 func (a *App) headerView(totalH int) string {
-	w := maxInt(10, a.width-4)
-	active := a.zone == ZoneHeader // no focus step: selected = active
+	w := maxInt(10, a.mainWidth()-4)
+	active := a.zone == ZoneHeader && !a.sideFocus // no focus step: selected = active
 
 	border, _ := a.borderStyleFor(ZoneHeader)
 	conn, _ := a.cfg.Get(a.connName)
@@ -163,7 +166,7 @@ func (a *App) headerView(totalH int) string {
 }
 
 func (a *App) zoneBox(z Zone, title, content string, totalH int) string {
-	w := maxInt(10, a.width-4)
+	w := maxInt(10, a.mainWidth()-4)
 	style, titleStyle := a.borderStyleFor(z)
 	// title embedded on first line
 	box := style.Width(w + 2).Height(totalH - 2).Render(content)
@@ -212,11 +215,18 @@ func (a *App) View() string {
 	}
 	resContent := a.res.View()
 	if a.showTabBar() {
-		resContent = a.tabBar(maxInt(10, a.width-4)) + "\n" + resContent
+		resContent = a.tabBar(maxInt(10, a.mainWidth()-4)) + "\n" + resContent
 	}
 	resultsBox := a.zoneBox(ZoneResults, resTitle, resContent, resH)
 
-	main := lipgloss.JoinVertical(lipgloss.Left, header, editorBox, resultsBox, a.statusBar())
+	zones := lipgloss.JoinVertical(lipgloss.Left, header, editorBox, resultsBox)
+	switch {
+	case a.side != nil && a.sideWidth() >= a.width: // too narrow for both
+		zones = a.sideView(headerH + edH + resH)
+	case a.side != nil:
+		zones = lipgloss.JoinHorizontal(lipgloss.Top, zones, a.sideView(headerH+edH+resH))
+	}
+	main := zones + "\n" + a.statusBar()
 
 	// quit confirmation overlay (q)
 	if a.confirmQuit {
@@ -286,18 +296,22 @@ func (a *App) View() string {
 	}
 
 	// modal overlay
-	if a.form != nil || a.modal != nil {
+	if a.form != nil || a.qform != nil || a.modal != nil {
 		var inner string
-		if a.form != nil {
+		width := a.modalWidth()
+		switch {
+		case a.form != nil:
 			inner = a.form.View()
-		} else {
+		case a.qform != nil:
+			inner, width = a.qform.View(), a.qformWidth()
+		default:
 			inner = a.modal.View()
 		}
 		box := lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(colAccent).
 			Padding(0, 1).
-			Width(a.modalWidth() + 2).
+			Width(width + 2).
 			Render(inner)
 		return lipgloss.Place(a.width, a.height, lipgloss.Center, lipgloss.Center, box)
 	}
@@ -396,6 +410,7 @@ func windowHelp() string {
 		i18n.T("window.help.global.history"),
 		i18n.T("window.help.global.navigator"),
 		i18n.T("window.help.global.actions"),
+		i18n.T("window.help.global.queries"),
 		i18n.T("window.help.global.config"),
 		i18n.T("window.help.global.quit"),
 		"",
@@ -405,16 +420,19 @@ func windowHelp() string {
 }
 
 func (a *App) statusBar() string {
-	inModal := a.form != nil || a.modal != nil || a.nav != nil
+	inModal := a.form != nil || a.qform != nil || a.modal != nil || a.nav != nil
+	inSide := !inModal && a.side != nil && a.sideFocus
 	var mode string
 	var modeStyle lipgloss.Style
 	switch {
 	case a.form != nil && a.form.InsertMode(),
+		a.form == nil && a.qform != nil && a.qform.InsertMode(),
+		inSide && a.side.filtering,
 		a.form == nil && a.modal != nil && a.modal.InsertMode(),
 		a.form == nil && a.modal == nil && a.nav != nil && a.nav.filtering:
 		mode = i18n.T("mode.insert")
 		modeStyle = modeStyleInsert
-	case inModal:
+	case inModal, inSide:
 		mode = i18n.T("mode.normal")
 		modeStyle = modeStyleNormal
 	case !a.focused || a.zone == ZoneHeader:
@@ -447,7 +465,7 @@ func (a *App) statusBar() string {
 	}
 
 	pending := ""
-	if a.focused && !inModal {
+	if a.focused && !inModal && !inSide {
 		if a.zone == ZoneEditor {
 			pending = a.ed.PendingKeys()
 		} else if a.zone == ZoneResults {
@@ -471,6 +489,8 @@ func (a *App) statusBar() string {
 	switch {
 	case inModal:
 		hints = i18n.T("statusbar.hints.modal")
+	case inSide:
+		hints = i18n.T("statusbar.hints.queries")
 	case a.zone == ZoneHeader:
 		hints = i18n.T("statusbar.hints.header")
 	case !a.focused:

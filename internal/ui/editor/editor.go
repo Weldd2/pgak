@@ -133,6 +133,10 @@ type Editor struct {
 	compItems   []string            // filtered candidates
 	compSel     int                 // selected candidate; -1 = none (opened with an empty prefix)
 	compSource  CompletionSource    // host-supplied contextual candidates; nil = flat list only
+	triggers    []Trigger           // completion families opened by a character (see trigger.go)
+	compCands   []Candidate         // trigger popup: the candidates behind compItems; nil otherwise
+	compStart   int                 // trigger popup: column of the sigil
+	hintSource  HintSource          // one-line hint shown next to the cursor in insert mode
 
 	cursorStyle   lipgloss.Style
 	selStyle      lipgloss.Style
@@ -140,6 +144,8 @@ type Editor struct {
 	bannerStyle   lipgloss.Style
 	popupStyle    lipgloss.Style
 	popupSelStyle lipgloss.Style
+	hintStyle     lipgloss.Style
+	hintHiStyle   lipgloss.Style
 }
 
 // curStyle is the cursor look for the current mode. The cursor is drawn by
@@ -179,6 +185,9 @@ func New() *Editor {
 		popupStyle:  lipgloss.NewStyle().Background(lipgloss.Color("236")).Foreground(lipgloss.Color("252")),
 		popupSelStyle: lipgloss.NewStyle().Background(lipgloss.Color("24")).
 			Foreground(lipgloss.Color("231")).Bold(true),
+		hintStyle: lipgloss.NewStyle().Background(lipgloss.Color("236")).Foreground(lipgloss.Color("245")),
+		hintHiStyle: lipgloss.NewStyle().Background(lipgloss.Color("236")).
+			Foreground(lipgloss.Color("221")).Bold(true),
 	}
 }
 
@@ -834,7 +843,7 @@ func (e *Editor) updateInsert(msg tea.KeyMsg) {
 			// compAutoMinChars otherwise
 			if e.compActive {
 				e.refreshCompletion()
-			} else if len(runes) == 1 && (classOf(runes[0]) == 1 || runes[0] == '.' || runes[0] == ' ') {
+			} else if len(runes) == 1 && (classOf(runes[0]) == 1 || runes[0] == '.' || runes[0] == ' ' || e.isTrigger(runes[0])) {
 				e.openCompletion(compAutoMinChars)
 			}
 		}
@@ -1043,8 +1052,11 @@ func (e *Editor) View() string {
 		}
 	}
 	out := sb.String()
-	if e.compActive && e.focused && e.mode == Insert {
-		out = e.overlayCompletion(out)
+	if e.focused && e.mode == Insert {
+		out = e.overlayHint(out) // above the cursor; the popup goes below when it can
+		if e.compActive {
+			out = e.overlayCompletion(out)
+		}
 	}
 	return out
 }

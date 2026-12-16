@@ -46,6 +46,21 @@ type formField struct {
 	secret      bool   // value is masked on screen
 }
 
+// typeKey applies a key typed in the field: text is appended, backspace
+// removes the last character.
+func (f *formField) typeKey(msg tea.KeyMsg) {
+	switch {
+	case msg.String() == "backspace":
+		if rs := []rune(f.value); len(rs) > 0 {
+			f.value = string(rs[:len(rs)-1])
+		}
+	case msg.Type == tea.KeySpace:
+		f.value += " "
+	case msg.Type == tea.KeyRunes:
+		f.value += string(msg.Runes)
+	}
+}
+
 const passwordField = 4
 
 // FormResult is emitted when the form is canceled or submitted (ctrl+s).
@@ -201,19 +216,8 @@ func (f *ConnForm) Update(msg tea.KeyMsg) *FormResult {
 			f.insert = true
 		case "shift+tab", "up":
 			f.cursor = (f.cursor - 1 + len(f.fields)) % len(f.fields)
-		case "backspace":
-			if len(fld.value) > 0 {
-				rs := []rune(fld.value)
-				fld.value = string(rs[:len(rs)-1])
-			}
 		default:
-			if msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace {
-				if msg.Type == tea.KeySpace {
-					fld.value += " "
-				} else {
-					fld.value += string(msg.Runes)
-				}
-			}
+			fld.typeKey(msg)
 		}
 		return nil
 	}

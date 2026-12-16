@@ -100,6 +100,9 @@ type Config struct {
 	// ExportDir is where result exports are written (default: the working
 	// directory). A leading ~/ is the home directory.
 	ExportDir string `json:"export_dir,omitempty"`
+	// Queries are the saved (favorite) queries, called as @name(args) from
+	// the editor (see queries.go).
+	Queries []SavedQuery `json:"queries,omitempty"`
 }
 
 // DefaultMaxRows is the row cap applied when max_rows is not set.

@@ -108,11 +108,15 @@ func (e *Editor) qualifierColumns(start int) (cols []string, ok bool) {
 // CompletionActive reports whether the completion popup is open.
 func (e *Editor) CompletionActive() bool { return e.compActive }
 
-// compPrefix returns the start column and text of the identifier right
-// before the cursor on the current line.
+// compPrefix returns the start column and text of what is being completed
+// on the current line: the word of an open trigger popup (sigil included),
+// else the identifier right before the cursor.
 func (e *Editor) compPrefix() (int, string) {
 	line := e.line()
 	col := clampInt(e.col, 0, len(line))
+	if e.compCands != nil && e.compStart <= col {
+		return e.compStart, string(line[e.compStart:col])
+	}
 	start := col
 	for start > 0 && classOf(line[start-1]) == 1 {
 		start--
@@ -136,6 +140,19 @@ func (e *Editor) compPrefix() (int, string) {
 // A candidate starting with a double quote ("Order Items") also matches on
 // the name inside the quotes.
 func (e *Editor) compFilter(minChars int) (items []string, noSel bool) {
+	e.compCands = nil
+	// in the word of a trigger ("@na|"): its own candidates, right away
+	if t, col, word, ok := e.triggerAt(); ok {
+		cands := t.Source(e.Value(), e.Offset(), word)
+		if len(cands) == 0 {
+			return nil, false
+		}
+		for _, c := range cands {
+			items = append(items, c.Label)
+		}
+		e.compCands, e.compStart = cands, col
+		return items, false
+	}
 	start, prefix := e.compPrefix()
 	candidates := e.completions
 	fromSource := false
@@ -210,6 +227,7 @@ func (e *Editor) refreshCompletion() {
 func (e *Editor) closeCompletion() {
 	e.compActive = false
 	e.compItems = nil
+	e.compCands = nil
 	e.compSel = 0
 }
 
@@ -221,6 +239,10 @@ func (e *Editor) acceptCompletion() {
 	sel := maxInt(e.compSel, 0)
 	if !e.compActive || sel >= len(e.compItems) {
 		e.closeCompletion()
+		return
+	}
+	if e.compCands != nil { // a trigger candidate replaces its whole word
+		e.acceptCandidate(e.compCands[sel])
 		return
 	}
 	cand := e.compItems[sel]

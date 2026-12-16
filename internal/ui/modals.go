@@ -188,7 +188,7 @@ func (a *App) handleQuickAction(action string) (tea.Model, tea.Cmd) {
 			return a, nil
 		case action == "explain":
 			return a.execute("EXPLAIN " + stmt)
-		case !db.ReadsOnly(stmt): // ANALYZE really runs the statement
+		case !a.readsOnly(stmt): // ANALYZE really runs the statement
 			a.setErr(i18n.T("status.error.explainwrite"))
 			return a, nil
 		}
@@ -223,6 +223,20 @@ ORDER BY duration DESC`)
 	}
 	return a, nil
 }
+
+// readsOnly is db.ReadsOnly on a statement whose macro calls are expanded.
+func (a *App) readsOnly(stmt string) bool {
+	if sql, err := a.expandMacros(stmt); err == nil {
+		stmt = sql
+	}
+	return db.ReadsOnly(stmt)
+}
+
+// qformWidth / qformHeight are the inner size of the saved query form: it
+// holds a SQL editor, so it is larger than the other modals.
+func (a *App) qformWidth() int { return clampInt(a.width-10, 30, 110) }
+
+func (a *App) qformHeight() int { return clampInt(a.height-6, 14, 36) }
 
 // ---------------------------------------------------------- table actions
 

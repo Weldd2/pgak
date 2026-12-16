@@ -75,12 +75,16 @@ type App struct {
 	modalPurp   string
 	nav         *Navigator // connection → database → schema → table navigator (space)
 	form        *ConnForm
-	showHelp    string // help overlay (?): helpNone, helpResults or helpWindow
-	confirmQuit bool   // quit confirmation overlay (q)
+	side        *QueryPanel // saved queries sidebar (ctrl+q); nil = closed
+	sideFocus   bool        // the sidebar has the focus (it may be open without it)
+	qform       *QueryForm  // saved query form, opened from the sidebar
+	showHelp    string      // help overlay (?): helpNone, helpResults or helpWindow
+	confirmQuit bool        // quit confirmation overlay (q)
 
 	// destructive statements waiting for a confirmation (connections with
 	// "confirm"): the script to run and the reasons shown in the overlay
 	confirmSQL string
+	confirmSrc string // the same script as typed (macro calls not expanded)
 	lastSQL    string // last script sent to the server
 
 	confirmDel *rowDelete // row waiting for a delete confirmation (dd)
@@ -117,6 +121,7 @@ func NewApp(cfg *config.Config, hist *history.History) *App {
 		},
 	}
 	a.ed.SetCompletionSource(a.completionSource)
+	a.installMacros(a.ed)
 	return a
 }
 
@@ -399,6 +404,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		a.setOK(i18n.T("status.configreloaded"))
+		a.checkQueries() // saved queries written by hand
 		return a, nil
 
 	case tea.KeyMsg:
@@ -511,10 +517,10 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// ----- destructive statement confirmation: only y runs it
 	if a.confirmSQL != "" {
-		sql := a.confirmSQL
-		a.confirmSQL, a.confirmWhy = "", nil
+		sql, src := a.confirmSQL, a.confirmSrc
+		a.confirmSQL, a.confirmSrc, a.confirmWhy = "", "", nil
 		if key == "y" || key == "Y" {
-			return a.start(sql)
+			return a.start(sql, src)
 		}
 		a.setOK(i18n.T("status.notrun"))
 		return a, nil
@@ -557,6 +563,14 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 
+	// ----- saved query form
+	if a.qform != nil {
+		if res := a.qform.Update(msg); res != nil {
+			a.queryFormDone(res)
+		}
+		return a, nil
+	}
+
 	// ----- select modal
 	if a.modal != nil {
 		if res := a.modal.Update(msg); res != nil {
@@ -594,6 +608,9 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case "ctrl+o":
 		return a.openConfigEditor()
+	case "ctrl+q":
+		a.toggleSide()
+		return a, nil
 	case "ctrl+j":
 		a.setZone((a.zone + 1) % zoneCount)
 		return a, nil
@@ -610,6 +627,12 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return a, nil
 		}
+	}
+
+	// ----- saved queries sidebar: it has the keys while it has the focus
+	// (the global ones above still work, and tab goes back to the zones)
+	if a.side != nil && a.sideFocus {
+		return a.sideKey(msg)
 	}
 
 	// ----- header: never takes the focus. It has no vertical action, so h/l
@@ -630,6 +653,8 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a.quit()
 		case " ", "space":
 			return a, a.openNavigator(lvlTable, "")
+		case "@":
+			a.toggleSide()
 		default:
 			return a, a.handleHeaderKey(key)
 		}
@@ -643,6 +668,8 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.setFocused(true)
 		case " ", "space":
 			return a, a.openNavigator(lvlTable, "")
+		case "@":
+			a.toggleSide()
 		case "j", "l", "down", "right":
 			if a.zone < ZoneResults {
 				a.setZone(a.zone + 1)
@@ -753,6 +780,7 @@ func (a *App) resIdle() bool {
 
 func (a *App) setZone(z Zone) {
 	a.res.CancelEdit()
+	a.sideFocus = false
 	a.zone = z
 	a.layout()
 }
@@ -766,6 +794,7 @@ func (a *App) leaveHeader(z Zone) {
 
 func (a *App) setFocused(b bool) {
 	a.res.CancelEdit()
+	a.sideFocus = false
 	a.focused = b
 	a.layout()
 }
@@ -806,15 +835,22 @@ func (a *App) runCurrent() (tea.Model, tea.Cmd) {
 	return a.execute(db.StatementAt(a.ed.Value(), a.ed.Offset()))
 }
 
-// execute runs a script on the connection. On a connection with "confirm",
-// destructive statements first ask for a confirmation.
-func (a *App) execute(sql string) (tea.Model, tea.Cmd) {
+// execute runs a script on the connection, its macro calls (@name(args))
+// replaced by their SQL. On a connection with "confirm", destructive
+// statements first ask for a confirmation. The history keeps the script as
+// typed.
+func (a *App) execute(src string) (tea.Model, tea.Cmd) {
 	if a.client == nil {
 		a.setErr(i18n.T("status.error.noconn"))
 		return a, nil
 	}
-	sql = strings.TrimSpace(sql)
-	if sql == "" {
+	src = strings.TrimSpace(src)
+	sql, err := a.expandMacros(src)
+	if err != nil {
+		a.setErr(macroErrText(err))
+		return a, nil
+	}
+	if sql = strings.TrimSpace(sql); sql == "" {
 		a.setErr(i18n.T("status.error.emptyquery"))
 		return a, nil
 	}
@@ -826,19 +862,20 @@ func (a *App) execute(sql string) (tea.Model, tea.Cmd) {
 			}
 		}
 		if len(why) > 0 {
-			a.confirmSQL, a.confirmWhy = sql, why
+			a.confirmSQL, a.confirmSrc, a.confirmWhy = sql, src, why
 			return a, nil
 		}
 	}
-	return a.start(sql)
+	return a.start(sql, src)
 }
 
-// start sends a script to the server.
-func (a *App) start(sql string) (tea.Model, tea.Cmd) {
+// start sends a script to the server; src is the same script as typed,
+// kept by the history.
+func (a *App) start(sql, src string) (tea.Model, tea.Cmd) {
 	a.lastSQL = sql
 	a.setOK(i18n.T("status.executing.hint"))
 	a.client.MaxRows = a.cfg.RowLimit()
-	return a, queryCmd(a.begin(), a.client, a.schema, sql)
+	return a, queryCmd(a.begin(), a.client, a.schema, sql, src)
 }
 
 func (a *App) runSQL(sql string) (tea.Model, tea.Cmd) {

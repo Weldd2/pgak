@@ -298,3 +298,33 @@ func ReadsOnly(stmt string) bool {
 	}
 	return false
 }
+
+// CommentMask reports, for each rune of a script, whether it is inside a
+// comment. A comment written inside a dollar-quoted body is part of that
+// quoted text, not a comment of the script.
+func CommentMask(rs []rune) []bool {
+	mask := make([]bool, len(rs))
+	scan(rs, func(kind tokKind, a, b int) {
+		if kind == tokComment {
+			for i := a; i < b && i < len(mask); i++ {
+				mask[i] = true
+			}
+		}
+	})
+	return mask
+}
+
+// CodeMask reports, for each rune of a script, whether it is plain code:
+// outside quoted text (strings, quoted identifiers, dollar-quoted bodies)
+// and comments. Semicolons are code.
+func CodeMask(rs []rune) []bool {
+	mask := make([]bool, len(rs))
+	scan(rs, func(kind tokKind, a, b int) {
+		if kind == tokCode || kind == tokSemi {
+			for i := a; i < b && i < len(mask); i++ {
+				mask[i] = true
+			}
+		}
+	})
+	return mask
+}

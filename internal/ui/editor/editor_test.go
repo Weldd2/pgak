@@ -922,3 +922,86 @@ func TestCompletionQuotedCandidate(t *testing.T) {
 		t.Fatalf("typed quote: %q", e.Value())
 	}
 }
+
+// A trigger opens its own popup on its sigil; its candidates replace the
+// whole word and may leave the cursor inside what they write.
+func TestTriggerCompletion(t *testing.T) {
+	e := newCompEditor()
+	e.SetFocused(true)
+	var asked []string
+	e.AddTrigger(Trigger{
+		Rune: '@',
+		Word: func(r rune) bool { return r == '-' || classOf(r) == 1 },
+		Source: func(buf string, off int, word string) []Candidate {
+			asked = append(asked, word)
+			var out []Candidate
+			for _, n := range []string{"user-flags", "now"} {
+				if strings.Contains(n, word) {
+					out = append(out, Candidate{Label: "@" + n + "(…)", Insert: "@" + n + "()", Back: 1})
+				}
+			}
+			return out
+		},
+	})
+	key(e, "i")
+	typeText(e, "select @")
+	if !e.CompletionActive() || len(e.compItems) != 2 || e.compSel != 0 {
+		t.Fatalf("after @: active=%v items=%v sel=%d", e.CompletionActive(), e.compItems, e.compSel)
+	}
+	typeText(e, "user-f") // "-" is part of the word
+	if !e.CompletionActive() || len(e.compItems) != 1 || asked[len(asked)-1] != "user-f" {
+		t.Fatalf("filtered: items=%v asked=%v", e.compItems, asked)
+	}
+	key(e, "enter")
+	typeText(e, "1")
+	if e.Value() != "select @user-flags(1)" {
+		t.Fatalf("accepted: %q", e.Value())
+	}
+	// the sigil glued to a word is not a trigger; nothing matching closes
+	key(e, "esc")
+	e.SetValue("")
+	key(e, "i")
+	typeText(e, "a@")
+	if e.CompletionActive() {
+		t.Fatalf("a@ opened the popup: %v", e.compItems)
+	}
+	typeText(e, " @zzz")
+	if e.CompletionActive() {
+		t.Fatalf("no candidate, popup open: %v", e.compItems)
+	}
+}
+
+func TestInsertTextAndHint(t *testing.T) {
+	e := New()
+	e.SetSize(40, 6)
+	e.SetFocused(true)
+	e.SetValue("select ")
+	key(e, "$")
+	e.InsertText("@q()", 1)
+	if e.Mode() != Insert || e.Value() != "select @q()" {
+		t.Fatalf("%q mode=%v", e.Value(), e.Mode())
+	}
+	typeText(e, "42")
+	if e.Value() != "select @q(42)" {
+		t.Fatalf("cursor: %q", e.Value())
+	}
+	key(e, "esc", "u")
+	if e.Value() != "select " {
+		t.Fatalf("undo: %q", e.Value())
+	}
+	e.SetHintSource(func(buf string, off int) (Hint, bool) {
+		return Hint{Text: "@q(a, b)", From: 3, To: 4}, strings.HasSuffix(buf[:off], "(")
+	})
+	key(e, "A")
+	if strings.Contains(e.View(), "@q(a, b)") {
+		t.Fatal("hint shown where the source has none")
+	}
+	typeText(e, "@q(")
+	if v := e.View(); !strings.Contains(v, "@q(") || !strings.Contains(v, ", b)") {
+		t.Fatalf("hint not rendered:\n%s", v)
+	}
+	key(e, "esc")
+	if strings.Contains(e.View(), ", b)") {
+		t.Fatal("hint shown in normal mode")
+	}
+}

@@ -155,6 +155,7 @@ The header (connection / database / schema) has no focus step: as soon as it is 
 | `esc` / `ctrl+c` while a query runs | cancel it on the server (the session stays usable; a second `ctrl+c` quits) |
 | `ctrl+p` | query history (query zone) |
 | `ctrl+t` | quick actions menu |
+| `ctrl+q` | saved queries sidebar (also `@` in window mode) — see [Saved queries](#saved-queries-ctrlq) |
 | `space` | navigator, in window mode, in the header, in the editor in normal mode and in the results (see below) |
 | `ctrl+c` | quit |
 
@@ -344,6 +345,71 @@ On the tables — pinned ones first (`★`), then the most used (see `usage.json
 Running an action counts as a use of the table. Pins are stored in `usage.json`, per database and schema, shared across connections.
 
 On the connections — last opened first: `e` edit, `n` new, `x` delete. The form opens over the navigator, which is back once it closes.
+
+## Saved queries (`ctrl+q`)
+
+A favorite query is saved once, with parameters, and called from the editor by its name:
+
+```sql
+@user-flags(42, 23, 31)
+```
+
+On `ctrl+e` / `ctrl+x` the call is replaced by the SQL of the query, its `:name` placeholders replaced by the arguments. The history keeps the script as typed.
+
+**Writing a call.** In insert mode, `@` opens the completion on the saved queries of the current connection, shown with their signature (`@user-flags(user_id, center_id, feature=NULL)`); the typed text filters them (names starting with it first, then names containing it). Accepting writes `@name()` with the cursor between the parentheses, and a hint above the cursor shows the signature, the parameter being typed highlighted.
+
+- Arguments are positional, named (`@user-flags(center_id => 23, user_id => 42)`), or both — positional ones first.
+- A parameter declared with a default (`limit=100`) may be left out.
+- Arguments are **pasted as SQL text**, not bound: `42`, `'alice'`, `now() - interval '1 day'`, `(1, 2, 3)`. `:name` is replaced inside strings and dollar-quoted bodies too, so a `DO $$ … $$` block can take parameters: write `':schema'` in the SQL and call with a bare `@q(public)`, or `:schema` and call with `@q('public')`. Comments, casts (`x::int`) and a colon glued to a word (`'12:30'`, `a[1:n]`) are left alone.
+- A call can stand anywhere its SQL can: alone, or inside a statement — `SELECT count(*) FROM (@user-flags(42, 23)) f`. A saved query may call another one.
+- A name that is not a saved query of the connection is sent as written (`@` is also a PostgreSQL operator).
+
+**The sidebar.** `ctrl+q` opens a panel on the right listing the saved queries, with a preview (signature, description, connections, SQL) of the one highlighted. Queries that are not available on the current connection are dimmed, last.
+
+| Key | Action |
+|---|---|
+| `j` / `k`, `g` / `G` | move |
+| `↵` / `i` / `l` | write the call in the editor, cursor between the parentheses (insert mode) |
+| `e` | edit the query (form) |
+| `n` | new query, from the statement under the cursor of the editor (or the selection) |
+| `x` | delete (asks `y`) |
+| `y` | copy the SQL to the clipboard |
+| `/` | filter (name and description) |
+| `esc` / `h` | back to the windows — the panel stays open, as a reminder |
+| `q` / `ctrl+q` | close |
+
+In the form, `j` / `k` move between the fields and `i` edits; on the SQL, `i` / `↵` enters an embedded vim editor (same completion as the main one; `esc` in normal mode comes back to the fields). `ctrl+s` saves.
+
+**In the config file.** The same queries live in `config.json` (`ctrl+o`), under `queries`:
+
+```json
+{
+  "queries": [
+    {
+      "name": "user-flags",
+      "description": "feature flags enabled for a user, per center",
+      "params": ["user_id", "center_id", "feature=NULL"],
+      "connections": ["prod", "staging"],
+      "sql": [
+        "SELECT u.email, c.name AS center, f.key",
+        "FROM user_feature_flags f",
+        "JOIN users u ON u.id = f.user_id",
+        "JOIN centers c ON c.id = f.center_id",
+        "WHERE f.user_id = :user_id AND f.center_id IN (:center_id)",
+        "  AND (:feature IS NULL OR f.key = :feature)"
+      ]
+    }
+  ]
+}
+```
+
+| Field | Effect |
+|---|---|
+| `name` | what follows `@`: letters, digits, `_` and `-` |
+| `description` | shown in the sidebar |
+| `params` | parameters in call order; `name=default` makes one optional. Left out: the `:name` of the SQL, in order of first appearance |
+| `connections` | connections the query belongs to; left out: all of them. A query bound to a connection may share its name with a global one, which it overrides there |
+| `sql` | a string, or an array of lines |
 
 ## History
 
@@ -535,6 +601,7 @@ L'en-tête (connexion / base / schéma) n'a pas d'étape de focus : dès qu'il e
 | `esc` / `ctrl+c` pendant une requête | l'annuler côté serveur (la session reste utilisable ; un second `ctrl+c` quitte) |
 | `ctrl+p` | historique des requêtes (zone requête) |
 | `ctrl+t` | menu quick actions |
+| `ctrl+q` | panneau des requêtes enregistrées (aussi `@` en mode fenêtre) — voir [Requêtes enregistrées](#requêtes-enregistrées-ctrlq) |
 | `espace` | navigateur, en mode fenêtre, dans l'en-tête, dans l'éditeur en mode normal et dans les résultats (voir plus bas) |
 | `ctrl+c` | quitter |
 
@@ -724,6 +791,71 @@ Sur les tables — les épinglées d'abord (`★`), puis les plus utilisées (vo
 Lancer une action compte comme une utilisation de la table. Les épingles sont enregistrées dans `usage.json`, par base et schéma, partagées entre connexions.
 
 Sur les connexions — de la plus récemment ouverte à la plus ancienne : `e` éditer, `n` nouvelle, `x` supprimer. Le formulaire s'ouvre par-dessus le navigateur, qui revient quand il se ferme.
+
+## Requêtes enregistrées (`ctrl+q`)
+
+Une requête favorite s'enregistre une fois, avec ses paramètres, et s'appelle depuis l'éditeur par son nom :
+
+```sql
+@user-flags(42, 23, 31)
+```
+
+À `ctrl+e` / `ctrl+x`, l'appel est remplacé par le SQL de la requête, ses `:nom` remplacés par les arguments. L'historique garde le script tel que tapé.
+
+**Écrire un appel.** En mode insertion, `@` ouvre la complétion sur les requêtes enregistrées de la connexion courante, affichées avec leur signature (`@user-flags(user_id, center_id, feature=NULL)`) ; le texte tapé les filtre (les noms qui commencent par lui d'abord, puis ceux qui le contiennent). Valider écrit `@nom()` avec le curseur entre les parenthèses, et une bulle au-dessus du curseur affiche la signature, le paramètre en cours de saisie mis en évidence.
+
+- Les arguments sont positionnels, nommés (`@user-flags(center_id => 23, user_id => 42)`), ou les deux — les positionnels d'abord.
+- Un paramètre déclaré avec un défaut (`limit=100`) peut être omis.
+- Les arguments sont **collés comme du texte SQL**, pas liés : `42`, `'alice'`, `now() - interval '1 day'`, `(1, 2, 3)`. Un `:nom` est remplacé aussi dans les chaînes et les corps `$$`, donc un bloc `DO $$ … $$` peut prendre des paramètres : écrire `':schema'` dans le SQL et appeler `@q(public)` sans quotes, ou `:schema` et appeler `@q('public')`. Les commentaires, les casts (`x::int`) et un deux-points collé à un mot (`'12:30'`, `a[1:n]`) ne sont pas touchés.
+- Un appel se place partout où son SQL peut se placer : seul, ou dans une requête — `SELECT count(*) FROM (@user-flags(42, 23)) f`. Une requête enregistrée peut en appeler une autre.
+- Un nom qui n'est pas une requête enregistrée de la connexion est envoyé tel quel (`@` est aussi un opérateur PostgreSQL).
+
+**Le panneau latéral.** `ctrl+q` ouvre à droite un panneau listant les requêtes enregistrées, avec un aperçu (signature, description, connexions, SQL) de celle sous le curseur. Celles qui ne sont pas disponibles sur la connexion courante sont grisées, en dernier.
+
+| Touche | Action |
+|---|---|
+| `j` / `k`, `g` / `G` | se déplacer |
+| `↵` / `i` / `l` | écrire l'appel dans l'éditeur, curseur entre les parenthèses (mode insertion) |
+| `e` | éditer la requête (formulaire) |
+| `n` | nouvelle requête, à partir de la requête sous le curseur de l'éditeur (ou de la sélection) |
+| `x` | supprimer (demande `y`) |
+| `y` | copier le SQL dans le presse-papier |
+| `/` | filtrer (nom et description) |
+| `esc` / `h` | retour aux fenêtres — le panneau reste ouvert, en aide-mémoire |
+| `q` / `ctrl+q` | fermer |
+
+Dans le formulaire, `j` / `k` passent d'un champ à l'autre et `i` édite ; sur le SQL, `i` / `↵` entre dans un éditeur vim embarqué (même complétion que l'éditeur principal ; `esc` en mode normal revient aux champs). `ctrl+s` enregistre.
+
+**Dans le fichier de config.** Les mêmes requêtes vivent dans `config.json` (`ctrl+o`), sous `queries` :
+
+```json
+{
+  "queries": [
+    {
+      "name": "user-flags",
+      "description": "feature flags actifs d'un utilisateur, par centre",
+      "params": ["user_id", "center_id", "feature=NULL"],
+      "connections": ["prod", "staging"],
+      "sql": [
+        "SELECT u.email, c.name AS center, f.key",
+        "FROM user_feature_flags f",
+        "JOIN users u ON u.id = f.user_id",
+        "JOIN centers c ON c.id = f.center_id",
+        "WHERE f.user_id = :user_id AND f.center_id IN (:center_id)",
+        "  AND (:feature IS NULL OR f.key = :feature)"
+      ]
+    }
+  ]
+}
+```
+
+| Champ | Effet |
+|---|---|
+| `name` | ce qui suit `@` : lettres, chiffres, `_` et `-` |
+| `description` | affichée dans le panneau |
+| `params` | paramètres dans l'ordre d'appel ; `nom=défaut` en rend un optionnel. Omis : les `:nom` du SQL, dans l'ordre de première apparition |
+| `connections` | connexions auxquelles la requête appartient ; omis : toutes. Une requête liée à une connexion peut porter le nom d'une requête globale, qu'elle remplace sur cette connexion |
+| `sql` | une chaîne, ou un tableau de lignes |
 
 ## Historique
 

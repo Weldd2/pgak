@@ -268,7 +268,7 @@ func (a *App) runNav(t navTarget) (tea.Model, tea.Cmd) {
 // navCmd runs the statement of a hop like a normal run (search_path,
 // cancellation, connection loss) and marks the outcome to be appended.
 func navCmd(ctx context.Context, client *db.Client, schema string, t navTarget) tea.Cmd {
-	run := queryCmd(ctx, client, schema, t.sql)
+	run := queryCmd(ctx, client, schema, t.sql, t.sql)
 	return func() tea.Msg {
 		msg := run().(queryDoneMsg)
 		msg.append, msg.label = true, t.label

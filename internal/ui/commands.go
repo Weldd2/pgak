@@ -51,6 +51,7 @@ func (a *App) connTestCmd(res *FormResult) tea.Cmd {
 func (a *App) saveConnection(res *FormResult) (tea.Model, tea.Cmd) {
 	a.cfg.Upsert(res.OldName, res.Conn)
 	if res.OldName != "" && res.OldName != res.Conn.Name {
+		a.cfg.RenameConnectionInQueries(res.OldName, res.Conn.Name)
 		_ = config.DeleteStoredPassword(res.OldName)
 		for i, n := range a.recent {
 			if n == res.OldName {
@@ -107,7 +108,7 @@ type stmtResult struct {
 
 type queryDoneMsg struct {
 	tx      byte         // transaction state of the session afterwards
-	query   string       // full editor text (for the history)
+	query   string       // the script as typed, macro calls included (for the history)
 	results []stmtResult // one per statement, in order
 	err     error        // global failure (search_path), nothing was run
 
@@ -218,8 +219,9 @@ func connectCmd(ctx context.Context, c config.Connection, database string) tea.C
 
 // queryCmd runs every statement of sql (split on top-level semicolons)
 // sequentially on the connection, one result per statement. Canceling ctx
-// cancels the running statement and skips the following ones.
-func queryCmd(ctx context.Context, client *db.Client, schema, sql string) tea.Cmd {
+// cancels the running statement and skips the following ones. src is the
+// script as typed (sql is src with its macro calls expanded).
+func queryCmd(ctx context.Context, client *db.Client, schema, sql, src string) tea.Cmd {
 	stmts := db.SplitStatements(sql)
 	if len(stmts) == 0 {
 		stmts = []string{sql}
@@ -230,7 +232,7 @@ func queryCmd(ctx context.Context, client *db.Client, schema, sql string) tea.Cm
 		cancel()
 		if err != nil {
 			log.Printf("query: set search_path %s: %v", schema, err)
-			return queryDoneMsg{query: sql, tx: client.TxStatus(),
+			return queryDoneMsg{query: src, tx: client.TxStatus(),
 				err: fmt.Errorf("set search_path %s: %w", schema, err)}
 		}
 		results := make([]stmtResult, 0, len(stmts))
@@ -245,6 +247,6 @@ func queryCmd(ctx context.Context, client *db.Client, schema, sql string) tea.Cm
 			}
 			results = append(results, stmtResult{sql: st, res: res, err: err})
 		}
-		return queryDoneMsg{query: sql, results: results, tx: client.TxStatus()}
+		return queryDoneMsg{query: src, results: results, tx: client.TxStatus()}
 	}
 }
